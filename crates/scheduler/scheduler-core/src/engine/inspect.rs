@@ -2,6 +2,19 @@ use super::SchedulerEngine;
 use crate::admission;
 use crate::node_state::TransientBanHold;
 use compact_str::CompactString;
+use scheduler_proto::{NodeKey, NodeType};
+
+/// A `codex_vm` slot whose 5h/7d window gate currently requires spendable credits to waive,
+/// whose last known credits reading reported spendable credits (`has_credits || unlimited`),
+/// and whose 10-minute credits TTL has already expired or will expire within the caller's
+/// `lead_ms` window.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodexCreditsRefreshCandidate {
+    pub vm_id: CompactString,
+    pub node_key: NodeKey,
+    pub credits_expires_at_ms: u64,
+    pub expired: bool,
+}
 
 impl SchedulerEngine {
     /// A failed promotion read needs one full seed on the next healthy tick,
@@ -238,5 +251,68 @@ impl SchedulerEngine {
     /// Helper for tests to check poison tracker entry count.
     pub fn poison_tracker_len(&self) -> usize {
         self.poison_tracker.len()
+    }
+
+    /// Return `codex_vm` slots that rely on spendable credits to bypass an active 5h/7d quota
+    /// gate and whose credits TTL has expired or will expire within `lead_ms`.
+    ///
+    /// Slots with an active node-level cooldown stay under the cooldown revalidation path; slots
+    /// whose 5h/7d windows are below their gate or whose last credits reading was explicitly
+    /// non-spendable (`Some(false)`) are excluded.
+    pub fn codex_credits_refresh_candidates(
+        &self,
+        lead_ms: u64,
+    ) -> Vec<CodexCreditsRefreshCandidate> {
+        let now = self.now_ms();
+        let deadline = now.saturating_add(lead_ms);
+        let snap = self.config.load();
+        let mut out = Vec::new();
+        for cfg in &snap.raw.nodes {
+            if cfg.node_type != NodeType::CodexVm || !cfg.enabled {
+                continue;
+            }
+            if cfg.node_id.trim().is_empty() {
+                continue;
+            }
+            let Some(rt) = self.nodes.get(&cfg.node_key) else {
+                continue;
+            };
+            let st = rt.inner.lock();
+            if !st.schedulable
+                || st.permanent_unschedulable
+                || st.node_cooldown_until_ms > now
+                || st.temp_unschedulable_until_ms.is_some_and(|u| u > now)
+            {
+                continue;
+            }
+            if !admission::codex_quota_gate_needs_credits_waiver(
+                cfg,
+                Some(&st),
+                &snap.raw.codex_quota,
+                now,
+            ) {
+                continue;
+            }
+            let Some(exp_opt) = admission::codex_known_spendable_credits(cfg, Some(&st)) else {
+                continue;
+            };
+            let credits_expires_at_ms = exp_opt.unwrap_or(0);
+            if credits_expires_at_ms > deadline {
+                continue;
+            }
+            out.push(CodexCreditsRefreshCandidate {
+                vm_id: cfg.node_id.clone(),
+                node_key: cfg.node_key.clone(),
+                credits_expires_at_ms,
+                expired: credits_expires_at_ms <= now,
+            });
+        }
+        out.sort_by(|a, b| {
+            b.expired
+                .cmp(&a.expired)
+                .then_with(|| a.credits_expires_at_ms.cmp(&b.credits_expires_at_ms))
+                .then_with(|| a.node_key.cmp(&b.node_key))
+        });
+        out
     }
 }

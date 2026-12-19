@@ -2919,6 +2919,55 @@ fn effective_codex_limits(
     (lim5, lim7, block5, block7)
 }
 
+/// Whether a Codex node's last recorded credits state reported spendable credits
+/// (`has_credits || unlimited`), regardless of whether the 10-minute TTL has already elapsed.
+/// Returns `Some(expires_at_ms)` when the last known reading had spendable credits, or `None`
+/// when credits are unknown or explicitly confirmed unavailable (`Some(false)`).
+pub(crate) fn codex_known_spendable_credits(
+    node: &BackendNodeConfig,
+    st: Option<&NodeMutable>,
+) -> Option<Option<u64>> {
+    if !is_codex_node(node) {
+        return None;
+    }
+    match st {
+        Some(s) if s.has_spendable_credits_live.is_some() => {
+            (s.has_spendable_credits_live == Some(true)).then_some(s.codex_credits_expires_at_ms)
+        }
+        _ => (node.has_spendable_credits == Some(true)).then_some(node.codex_credits_expires_at_ms),
+    }
+}
+
+/// Whether a `CodexVm` node's 5h/7d window utilization currently reaches either the soft quota
+/// gate (`quota_soft_exhausted_with_state`) or the new-session gate (`codex_new_sessions_blocked`),
+/// meaning the slot relies on spendable credits to remain schedulable before the window resets.
+pub(crate) fn codex_quota_gate_needs_credits_waiver(
+    node: &BackendNodeConfig,
+    st: Option<&NodeMutable>,
+    policy: &CodexQuotaPolicy,
+    now_ms: u64,
+) -> bool {
+    if node.node_type != NodeType::CodexVm {
+        return false;
+    }
+    let Some(st) = st else {
+        return false;
+    };
+    let u5 = st.effective_quota_5h_pct(now_ms);
+    let u7 = st.effective_quota_7d_pct(now_ms);
+    let (lim5, lim7, block5, block7) = effective_codex_limits(node, Some(st), policy);
+    if (block5 && u5 >= lim5) || (block7 && u7 >= lim7) {
+        return true;
+    }
+    if (0.3..=1.0).contains(&policy.new_session_ratio) {
+        let start = (policy.new_session_ratio * 100.0) as f32;
+        if (block5 && u5 >= start) || (block7 && u7 >= start) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Mirrors `hasSpendableCodexCredits(vm, now)` (`codex-usage.mjs:164-169`):
 /// a fresh reading (within `CODEX_CREDITS_TTL_MS`) with `has_credits || unlimited`
 /// waives the 5h/7d quota window gates while keeping explicit 429 cooldowns authoritative.
@@ -2927,20 +2976,10 @@ pub(crate) fn codex_has_spendable_credits(
     st: Option<&NodeMutable>,
     now_ms: u64,
 ) -> bool {
-    if !is_codex_node(node) {
+    let Some(expires_at_ms) = codex_known_spendable_credits(node, st) else {
         return false;
-    }
-    let (spendable, expires_at_ms) = match st {
-        Some(s) if s.has_spendable_credits_live.is_some() => (
-            s.has_spendable_credits_live == Some(true),
-            s.codex_credits_expires_at_ms,
-        ),
-        _ => (
-            node.has_spendable_credits == Some(true),
-            node.codex_credits_expires_at_ms,
-        ),
     };
-    spendable && expires_at_ms.is_some_and(|exp| exp > 0 && now_ms <= exp)
+    expires_at_ms.is_some_and(|exp| exp > 0 && now_ms <= exp)
 }
 
 pub(crate) fn codex_probe_blocked(

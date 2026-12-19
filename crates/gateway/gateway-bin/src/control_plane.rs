@@ -357,6 +357,7 @@ pub struct ControlPlaneRuntime {
     account_quota_book: Arc<AccountQuotaBook>,
     scheduler_store: Arc<gateway_store::SchedulerPersistenceStore>,
     engine: Arc<SchedulerEngine>,
+    cp_routes: Arc<CpRoutesState>,
     dataplane: DataplanePlatforms,
     lifecycle_flusher: LifecycleFlusher,
     cluster: Arc<ClusterManager>,
@@ -1125,6 +1126,7 @@ impl ControlPlaneRuntime {
             account_quota_book,
             scheduler_store: Arc::clone(&wired.store.scheduler_store),
             engine: Arc::clone(&engine),
+            cp_routes: Arc::clone(&cp_routes_state),
             dataplane: cfg.dataplane_platforms,
             lifecycle_flusher,
             cluster,
@@ -1190,6 +1192,36 @@ impl ControlPlaneRuntime {
                 }
             }));
         }
+
+        let role = Arc::clone(&self.role);
+        let cp_routes = Arc::clone(&self.cp_routes);
+        handles.push(tokio::spawn(async move {
+            if !scheduler_topology_applied(&cp_routes.engine)
+                && let Ok((_, mut events)) = cp_routes.engine.subscribe_events(None)
+            {
+                let _ = tokio::time::timeout(Duration::from_secs(15), async {
+                    while !scheduler_topology_applied(&cp_routes.engine) {
+                        if let Err(tokio::sync::broadcast::error::RecvError::Closed) =
+                            events.recv().await
+                        {
+                            break;
+                        }
+                    }
+                })
+                .await;
+            }
+            if !role.is_leader() {
+                return;
+            }
+            let _ = cp_routes
+                .cooldown_revalidator
+                .refresh_expiring_codex_credits(
+                    &cp_routes,
+                    crate::codex_cooldown_revalidation::CREDITS_REFRESH_LEAD_MS,
+                    crate::codex_cooldown_revalidation::CREDITS_REFRESH_ACTIVATION_MAX,
+                )
+                .await;
+        }));
 
         let role = Arc::clone(&self.role);
         let slots_svc = self.panel_state.slots.clone();
