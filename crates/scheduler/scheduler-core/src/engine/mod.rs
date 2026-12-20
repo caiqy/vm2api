@@ -18,6 +18,7 @@ mod reserve;
 mod sticky;
 mod topology;
 
+pub use self::inspect::CodexCreditsRefreshCandidate;
 use self::topology::TopologyOverlayState;
 use crate::account_cap::AccountConcurrency;
 use crate::affinity::{MachineStick, SessionStick};

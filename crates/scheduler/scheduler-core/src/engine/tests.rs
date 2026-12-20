@@ -1210,3 +1210,147 @@ async fn codex_stateless_requests_honor_balanced_fill_and_cache_first_strategies
     assert_eq!(cf_counts.get("vm-b").copied(), Some(2));
     assert_eq!(cf_counts.get("vm-c").copied(), Some(2));
 }
+
+#[test]
+fn codex_credits_refresh_candidates_filter_and_prioritize_expired_and_expiring_slots() {
+    let t0 = 1_800_000_000_000u64;
+    let lead_ms = 2 * 60_000u64;
+    let clock = std::sync::Arc::new(crate::ManualClock::new(t0));
+    let engine = SchedulerEngine::with_clock(
+        EngineOptions::default(),
+        std::sync::Arc::clone(&clock) as std::sync::Arc<dyn crate::Clock>,
+    );
+    engine.set_dataplane_owned_node_types(&[NodeType::CodexVm]);
+
+    let make_codex_node = |id: &str, block_on_7d: Option<bool>| BackendNodeConfig {
+        node_key: NodeKey::from(format!("codex_vm:{id}")),
+        node_type: NodeType::CodexVm,
+        node_id: CompactString::from(id),
+        provider: Provider::Openai,
+        protocol: Some(CompactString::const_new("openai_responses")),
+        owner_id: None,
+        plan_tier: Some(CompactString::const_new("plus")),
+        weight_tier_mode: WeightTierMode::Manual,
+        weight_tier: 5,
+        auto_weight_tier: None,
+        sub_weight: 10,
+        supported_models: Vec::new(),
+        capacity: NodeCapacityConfig {
+            max_concurrency: 2,
+            ..Default::default()
+        },
+        enabled: true,
+        temp_unschedulable_until_ms: None,
+        temp_unschedulable_reason: None,
+        quota_override: block_on_7d.map(|b| scheduler_proto::NodeQuotaOverride {
+            block_on_7d: Some(b),
+            ..Default::default()
+        }),
+        model_allowlist: Vec::new(),
+        active_hours_window: None,
+        account_session_key: None,
+        has_spendable_credits: None,
+        codex_credits_expires_at_ms: None,
+        codex_credits_balance: None,
+    };
+
+    let ids = [
+        ("vm-expired", None),
+        ("vm-expiring", None),
+        ("vm-fresh", None),
+        ("vm-no-credits", None),
+        ("vm-under-quota", None),
+        ("vm-cooled", None),
+        ("vm-unblocked-7d", Some(false)),
+    ];
+    let nodes: Vec<_> = ids.iter().map(|(id, b)| make_codex_node(id, *b)).collect();
+    let members: Vec<_> = ids
+        .iter()
+        .enumerate()
+        .map(|(i, (id, _))| PoolMemberConfig {
+            node_key: NodeKey::from(format!("codex_vm:{id}")),
+            node_type: NodeType::CodexVm,
+            node_id: CompactString::from(*id),
+            enabled: true,
+            member_role: MemberRole::Active,
+            weight_tier_override: None,
+            sub_weight_override: None,
+            prompt_mask_override: None,
+            member_order: i as i32,
+        })
+        .collect();
+    engine.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep-credits"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            nodes,
+            pools: vec![PoolConfig {
+                id: PoolId::from("pool-codex"),
+                members,
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    {
+        let cooled_rt = engine.get_or_ensure_node_state(&NodeKey::from("codex_vm:vm-cooled"));
+        let mut st = cooled_rt.inner.lock();
+        st.node_cooldown_until_ms = t0 + 3_600_000;
+        st.node_cooldown_reason = Some(CompactString::const_new("quota_exhausted"));
+        st.sync_fast(&cooled_rt.fast);
+    }
+
+    let reset_7d = t0 + 86_400_000;
+    let push = |id: &str, u7: f32, has_credits: bool, exp: Option<u64>| {
+        engine.update_telemetry_from_at(
+            TelemetrySource::DataPlane,
+            TelemetryBatchRequest {
+                source: TelemetrySource::DataPlane,
+                nodes: vec![NodeTelemetryUpdate {
+                    node_key: NodeKey::from(format!("codex_vm:{id}")),
+                    quota_util_7d_pct: Some(u7),
+                    quota_reset_7d_at_ms: Some(Some(reset_7d)),
+                    has_spendable_credits: Some(has_credits),
+                    codex_credits_expires_at_ms: Some(exp),
+                    ..Default::default()
+                }],
+            },
+            t0,
+            None,
+        );
+    };
+
+    // Expired 1 hour ago, 7d saturated -> highest priority (expired = true).
+    push("vm-expired", 100.0, true, Some(t0 - 3_600_000));
+    // Expiring in 90s (within 2m lead window), 7d saturated -> second priority (expired = false).
+    push("vm-expiring", 100.0, true, Some(t0 + 90_000));
+    // Fresh (8m left, beyond 2m lead window) -> excluded.
+    push("vm-fresh", 100.0, true, Some(t0 + 8 * 60_000));
+    // Explicitly no credits -> excluded.
+    push("vm-no-credits", 100.0, false, None);
+    // Under quota -> excluded even with expired credits.
+    push("vm-under-quota", 50.0, true, Some(t0 - 3_600_000));
+    // Active 429 cooldown -> excluded (handled by cooldown revalidator).
+    push("vm-cooled", 100.0, true, Some(t0 - 3_600_000));
+    // block_on_7d overridden to false -> gate not reached -> excluded.
+    push("vm-unblocked-7d", 100.0, true, Some(t0 - 3_600_000));
+
+    let cands = engine.codex_credits_refresh_candidates(lead_ms);
+    assert_eq!(cands.len(), 2);
+    assert_eq!(cands[0].vm_id.as_str(), "vm-expired");
+    assert!(cands[0].expired);
+    assert_eq!(cands[1].vm_id.as_str(), "vm-expiring");
+    assert!(!cands[1].expired);
+
+    // Advancing clock by 6.5 minutes brings `vm-fresh` into the 2-minute lead window.
+    clock.advance_ms(6 * 60_000 + 30_000);
+    let cands2 = engine.codex_credits_refresh_candidates(lead_ms);
+    let ids2: Vec<&str> = cands2.iter().map(|c| c.vm_id.as_str()).collect();
+    assert_eq!(ids2, vec!["vm-expired", "vm-expiring", "vm-fresh"]);
+    assert!(cands2[0].expired);
+    assert!(cands2[1].expired);
+    assert!(!cands2[2].expired);
+}

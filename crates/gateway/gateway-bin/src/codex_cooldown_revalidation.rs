@@ -41,6 +41,13 @@ const PROBE_TIMEOUT_SECS: u64 = 60;
 const MAX_INTERVAL_SECS: u64 = 3600;
 const MAX_AGE_SECS: u64 = 86_400;
 const MAX_PER_TICK_CAP: usize = 50;
+/// Proactively refresh spendable Codex credits before the 10-minute `CODEX_CREDITS_TTL_MS`
+/// elapses so slots relying on credits to bypass a saturated 5h/7d gate never deadlock on
+/// idle periods, reused WebSocket connections, or cold starts / blue-green promotions.
+pub(crate) const CREDITS_REFRESH_LEAD_MS: u64 = 2 * 60_000;
+pub(crate) const CREDITS_REFRESH_MAX_PER_TICK: usize = 8;
+pub(crate) const CREDITS_REFRESH_ACTIVATION_MAX: usize = MAX_PER_TICK_CAP;
+const CREDITS_REFRESH_FAILURE_BACKOFF_MS: i64 = 120_000;
 
 #[derive(Clone, Debug)]
 pub struct QuotaCooldownRevalidationConfig {
@@ -346,12 +353,13 @@ fn quota_telemetry_from_sample(
 /// Push a revalidated probe sample into the scheduler node state. `unrest` only drops the
 /// penalty; the quota reading that closed the gate stays in memory and a cleared slot gets no
 /// traffic to refresh it. Returns whether the engine accepted an update.
+#[cfg(test)]
 fn push_fresh_quota_sample(
     engine: &SchedulerEngine,
     node_key: NodeKey,
     sample: &QuotaSample,
 ) -> bool {
-    push_quota_sample(engine, node_key, sample, [None; 5], false)
+    push_quota_sample(engine, node_key, sample, Default::default(), None, None)
 }
 
 fn push_quota_sample(
@@ -359,7 +367,8 @@ fn push_quota_sample(
     node_key: NodeKey,
     sample: &QuotaSample,
     future: [Option<scheduler_proto::codex_quota::FutureClamp>; 5],
-    persisted_seed: bool,
+    seed_origin: Option<scheduler_proto::codex_quota::QuotaOrigin>,
+    grant: Option<&scheduler_proto::CodexGrant>,
 ) -> bool {
     // Not owned by the Rust dataplane: the control-plane telemetry carries the dynamic Codex
     // quota itself, a second writer would only race it.
@@ -370,15 +379,17 @@ fn push_quota_sample(
         return false;
     };
     update.codex_quota_future = future;
-    update.codex_persisted_seed = persisted_seed;
+    update.codex_seed_origin = seed_origin;
     let source = TelemetrySource::DataPlane;
     engine
-        .update_telemetry_from(
+        .update_telemetry_from_at(
             source,
             TelemetryBatchRequest {
                 source,
                 nodes: vec![update],
             },
+            engine.now_ms(),
+            grant,
         )
         .updated
         > 0
@@ -389,12 +400,13 @@ fn push_quota_sample(
 /// the control-plane telemetry omits dynamic quota (`omit_codex_dynamic`), so without this push
 /// the reading reaches vm.json and `codex_slot_runtime` but never the scheduler node; only live
 /// traffic headers would move it. `usage` is the persisted `build_codex_usage_view` shape.
-pub(crate) fn push_persisted_quota_reading(
+pub(crate) fn push_grant_quota_reading(
     engine: &SchedulerEngine,
     vm_id: &str,
     usage: &Value,
     credits: Option<&Value>,
     fetched_at_ms: i64,
+    grant: Option<&scheduler_proto::CodexGrant>,
 ) -> bool {
     let sample = QuotaSample {
         snapshot: usage.get("snapshot").filter(|v| v.is_object()).cloned(),
@@ -402,11 +414,25 @@ pub(crate) fn push_persisted_quota_reading(
         credits: credits.filter(|v| v.is_object()).cloned(),
         updated_at_ms: Some(fetched_at_ms),
     };
-    push_fresh_quota_sample(
+    push_quota_sample(
         engine,
         NodeKey::from(format!("{CODEX_NODE_TYPE}:{vm_id}")),
         &sample,
+        Default::default(),
+        None,
+        grant,
     )
+}
+
+#[cfg(test)]
+fn push_persisted_quota_reading(
+    engine: &SchedulerEngine,
+    vm_id: &str,
+    usage: &Value,
+    credits: Option<&Value>,
+    fetched_at_ms: i64,
+) -> bool {
+    push_grant_quota_reading(engine, vm_id, usage, credits, fetched_at_ms, None)
 }
 
 /// A probe sample carrying only the given standard windows, filed under their canonical roles
@@ -455,11 +481,35 @@ fn window_sample(
 /// `usage_updated_at` is not a window time: the data plane advances it on every event, a 429 that
 /// only left `codex_limited_until` included. `slots` yields `(vm record, runtime row)`; returns
 /// how many nodes accepted a reading.
+#[cfg(test)]
 pub(crate) fn seed_scheduler_from_codex_slots(
     engine: &SchedulerEngine,
     slots: impl IntoIterator<Item = (Value, Option<Value>)>,
     now_ms: i64,
 ) -> usize {
+    seed_scheduler_from_codex_slots_read(engine, slots, now_ms, RuntimeRows::Loaded)
+}
+
+/// Whether the seed's runtime rows were read. A `None` row of a [`Self::Loaded`] read means the
+/// slot has no row; after a [`Self::Failed`] read nothing is known about the row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RuntimeRows {
+    Loaded,
+    Failed,
+}
+
+/// [`seed_scheduler_from_codex_slots`] stating whether the runtime rows were read. Each field is
+/// pushed with its origin (`QuotaOrigin`): the row at its commit revision, or vm.json. vm.json
+/// read because the rows failed is not known to be the committed reading, so on a same-time tie
+/// it never replaces a held value (#4680 review P1-3).
+pub(crate) fn seed_scheduler_from_codex_slots_read(
+    engine: &SchedulerEngine,
+    slots: impl IntoIterator<Item = (Value, Option<Value>)>,
+    now_ms: i64,
+    rows: RuntimeRows,
+) -> usize {
+    use scheduler_proto::codex_quota::QuotaOrigin;
+    use vm2_schedcfg::codex_quota_record::ReadingSource;
     let mut seeded = 0;
     for (vm, runtime) in slots {
         if !vm2_schedcfg::codex::is_codex_vm(&vm) {
@@ -478,39 +528,69 @@ pub(crate) fn seed_scheduler_from_codex_slots(
         let Ok(now_ms) = u64::try_from(now_ms) else {
             continue;
         };
-        let picked =
-            vm2_schedcfg::codex_quota_record::newest_codex_reading(&vm, runtime.as_ref(), now_ms);
-        // Keep equal-time utilization and reset fields in the same telemetry update.
-        let mut by_time = std::collections::BTreeMap::<u64, Vec<_>>::new();
+        let (picked, from) = vm2_schedcfg::codex_quota_record::newest_codex_reading_sourced(
+            &vm,
+            runtime.as_ref(),
+            now_ms,
+        );
+        let revision = runtime
+            .as_ref()
+            .map_or(0, vm2_schedcfg::codex_quota_record::runtime_revision);
+        let origin = |f: QuotaField| match (from[f as usize], rows) {
+            (Some(ReadingSource::Row), _) => QuotaOrigin::Row(revision),
+            (_, RuntimeRows::Loaded) => QuotaOrigin::Disk,
+            (_, RuntimeRows::Failed) => QuotaOrigin::DiskFallback,
+        };
+        // Keep equal-time utilization and reset fields of one origin in the same update.
+        let mut by_time = std::collections::BTreeMap::<(u64, u8), (QuotaOrigin, Vec<_>)>::new();
         for f in QuotaField::WINDOWS.into_iter().chain(QuotaField::RESETS) {
             if let Some(Stamped {
                 value: FieldValue::Window(w),
                 at: Some(at),
             }) = picked.get(f)
             {
-                by_time.entry(*at).or_default().push((f.id(), w));
+                let origin = origin(f);
+                let group = u8::from(matches!(origin, QuotaOrigin::Row(_)));
+                by_time
+                    .entry((*at, group))
+                    .or_insert((origin, Vec::new()))
+                    .1
+                    .push((f.id(), w));
             }
         }
         let mut samples: Vec<_> = by_time
             .into_iter()
-            .map(|(at, windows)| window_sample(&windows, at))
+            .map(|((at, _), (origin, windows))| (window_sample(&windows, at), origin))
             .collect();
         if let Some(Stamped {
             value: FieldValue::Credits(credits),
             at: Some(at),
         }) = picked.get(QuotaField::Credits)
         {
-            samples.push(QuotaSample {
-                snapshot: None,
-                quota: None,
-                credits: Some(credits.clone()),
-                updated_at_ms: Some(*at as i64),
-            });
+            samples.push((
+                QuotaSample {
+                    snapshot: None,
+                    quota: None,
+                    credits: Some(credits.clone()),
+                    updated_at_ms: Some(*at as i64),
+                },
+                origin(QuotaField::Credits),
+            ));
         }
         let node_key = NodeKey::from(format!("{CODEX_NODE_TYPE}:{vm_id}"));
+        if rows == RuntimeRows::Failed {
+            engine.set_codex_seed_pending(&node_key, true);
+        }
         let mut accepted = false;
-        for sample in &samples {
-            accepted |= push_quota_sample(engine, node_key.clone(), sample, picked.future, true);
+        for (sample, origin) in &samples {
+            accepted |= push_quota_sample(
+                engine,
+                node_key.clone(),
+                sample,
+                picked.future.clone(),
+                Some(*origin),
+                None,
+            );
         }
         if accepted {
             seeded += 1;
@@ -651,6 +731,8 @@ pub struct CodexCooldownRevalidator {
     last_run: Mutex<Option<Value>>,
     last_scheduled_at_ms: AtomicI64,
     inflight: tokio::sync::Mutex<()>,
+    credits_backoff: Mutex<HashMap<String, i64>>,
+    credits_inflight: tokio::sync::Mutex<()>,
 }
 
 impl CodexCooldownRevalidator {
@@ -664,6 +746,8 @@ impl CodexCooldownRevalidator {
             last_run: Mutex::new(None),
             last_scheduled_at_ms: AtomicI64::new(0),
             inflight: tokio::sync::Mutex::new(()),
+            credits_backoff: Mutex::new(HashMap::new()),
+            credits_inflight: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -681,8 +765,18 @@ impl CodexCooldownRevalidator {
         self.last_run.lock().clone()
     }
 
-    /// Invoked by the Leader `JobRunner` heartbeat tick; respects `config.interval_secs` dynamically.
+    /// Invoked by the Leader `JobRunner` heartbeat tick; proactively refreshes expiring/expired
+    /// spendable Codex credits on saturated 5h/7d slots every tick, and respects
+    /// `config.interval_secs` dynamically for active `quota_exhausted` penalty revalidation.
     pub async fn maybe_run_scheduled(&self, cp: &CpRoutesState) -> Option<Value> {
+        let _ = self
+            .refresh_expiring_codex_credits(
+                cp,
+                CREDITS_REFRESH_LEAD_MS,
+                CREDITS_REFRESH_MAX_PER_TICK,
+            )
+            .await;
+
         let cfg = self.config();
         if !cfg.enabled {
             return None;
@@ -695,6 +789,164 @@ impl CodexCooldownRevalidator {
         }
         self.last_scheduled_at_ms.store(now_ms, Ordering::Relaxed);
         Some(self.run_once(cp).await)
+    }
+
+    /// Out-of-band read-only `/wham/usage` refresh for `codex_vm` slots that rely on spendable
+    /// credits to waive a saturated 5h/7d quota gate and whose 10-minute credits TTL has expired
+    /// or will expire within `lead_ms`.
+    pub async fn refresh_expiring_codex_credits(
+        &self,
+        cp: &CpRoutesState,
+        lead_ms: u64,
+        max_slots: usize,
+    ) -> Value {
+        self.refresh_expiring_codex_credits_with(
+            &cp.engine,
+            CpRoutesState::now_ms,
+            lead_ms,
+            max_slots,
+            |vm_id| async move {
+                match tokio::time::timeout(
+                    Duration::from_secs(PROBE_TIMEOUT_SECS),
+                    query_openai_quota_for_slot(cp, &vm_id),
+                )
+                .await
+                {
+                    Ok(v) => v,
+                    Err(_) => {
+                        json!({ "ok": false, "code": "probe_timeout", "error": "probe_timeout" })
+                    }
+                }
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn refresh_expiring_codex_credits_with<F, Fut>(
+        &self,
+        engine: &SchedulerEngine,
+        now_ms_fn: impl Fn() -> i64,
+        lead_ms: u64,
+        max_slots: usize,
+        mut probe: F,
+    ) -> Value
+    where
+        F: FnMut(String) -> Fut,
+        Fut: std::future::Future<Output = Value>,
+    {
+        let Ok(_guard) = self.credits_inflight.try_lock() else {
+            return json!({ "skipped": "inflight", "candidates": 0, "probed": 0, "refreshed": 0 });
+        };
+
+        let started_ms = now_ms_fn();
+        let all_candidates = engine.codex_credits_refresh_candidates(lead_ms);
+        let candidate_keys: HashSet<String> = all_candidates
+            .iter()
+            .map(|c| c.node_key.as_str().to_owned())
+            .collect();
+
+        let eligible: Vec<_> = {
+            let mut backoff = self.credits_backoff.lock();
+            backoff.retain(|k, until| candidate_keys.contains(k) || *until > started_ms);
+            all_candidates
+                .into_iter()
+                .filter(|c| {
+                    backoff
+                        .get(c.node_key.as_str())
+                        .is_none_or(|&until| until <= started_ms)
+                })
+                .take(max_slots)
+                .collect()
+        };
+
+        if eligible.is_empty() {
+            return json!({
+                "candidates": candidate_keys.len(),
+                "probed": 0,
+                "refreshed": 0,
+                "backoff": 0,
+                "items": [],
+            });
+        }
+
+        let mut probed_count: usize = 0;
+        let mut refreshed_count: usize = 0;
+        let mut backoff_count: usize = 0;
+        let mut items: Vec<Value> = Vec::new();
+
+        for cand in eligible {
+            probed_count += 1;
+            let node_key = cand.node_key.as_str().to_owned();
+            let vm_id = cand.vm_id.as_str().to_owned();
+            let probe_result = probe(vm_id.clone()).await;
+            let ok = probe_result
+                .get("ok")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+
+            let still_due = engine
+                .codex_credits_refresh_candidates(lead_ms)
+                .iter()
+                .any(|c| c.node_key == cand.node_key);
+
+            let (action, reason) = if ok && !still_due {
+                self.credits_backoff.lock().remove(&node_key);
+                refreshed_count += 1;
+                let detail = match extract_quota_sample(&probe_result) {
+                    Ok(sample) => match codex_credits_from_sample(&sample) {
+                        Some(c) if c.is_spendable() => "credits_refreshed",
+                        Some(_) => "credits_exhausted",
+                        None => "windows_recovered",
+                    },
+                    Err(_) => "resolved",
+                };
+                ("refreshed", detail.to_owned())
+            } else {
+                let now_after = now_ms_fn();
+                self.credits_backoff.lock().insert(
+                    node_key.clone(),
+                    now_after.saturating_add(CREDITS_REFRESH_FAILURE_BACKOFF_MS),
+                );
+                backoff_count += 1;
+                let err_reason = if !ok {
+                    probe_result
+                        .get("error")
+                        .or_else(|| probe_result.get("code"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or("probe_failed")
+                        .to_owned()
+                } else {
+                    "credits_unchanged".to_owned()
+                };
+                ("backoff", err_reason)
+            };
+
+            info!(
+                event = "codex_credits_refresh",
+                node_key = %node_key,
+                vm_id = %vm_id,
+                expired = cand.expired,
+                action = action,
+                reason = %reason,
+                "[codex-credits-refresh] slot refresh completed"
+            );
+            items.push(json!({
+                "node_key": node_key,
+                "vm_id": vm_id,
+                "expired": cand.expired,
+                "action": action,
+                "reason": reason,
+            }));
+        }
+
+        json!({
+            "candidates": candidate_keys.len(),
+            "probed": probed_count,
+            "refreshed": refreshed_count,
+            "backoff": backoff_count,
+            "items": items,
+        })
     }
 
     async fn list_active_codex_penalties(
@@ -2920,6 +3172,7 @@ mod tests {
         use super::*;
 
         mod round5;
+        mod round8;
 
         fn header_map(pairs: &[(&str, &str)]) -> http::HeaderMap {
             let mut headers = http::HeaderMap::new();
@@ -3363,5 +3616,250 @@ mod tests {
             assert_eq!(live_spendable(&engine), Some(false));
             assert!(gate_reached(&engine));
         }
+    }
+
+    #[tokio::test]
+    async fn credits_refresh_recovers_expired_seeded_slot_renews_before_ttl_and_stops_when_exhausted()
+     {
+        let stale_fetched = CLOCK_T0 - 66 * 60_000;
+        let reset_7d = CLOCK_T0 + 2 * 86_400_000;
+        let mut vm = persisted_codex_vm("vm-test", stale_fetched, 0.0, 100.0);
+        vm["status"] = json!("running");
+        vm["codex"]["chatgpt_account_id"] = json!("acct-credits-e2e");
+        let acct_key = vm2_schedcfg::codex::resolve_codex_account_session_key(&vm);
+        vm["codex"]["extra"]["codex_quota_account"] = json!(acct_key);
+        let row = json!({
+            "vm_id": "vm-test",
+            "used_7d_pct": 100.0,
+            "reset_7d_at": iso(reset_7d),
+            "usage_updated_at": iso(stale_fetched),
+            "credits": {
+                "has_credits": true,
+                "unlimited": false,
+                "balance": "23674.01",
+                "fetched_at": iso(stale_fetched),
+            },
+            "extra": vm["codex"]["extra"].clone(),
+        });
+
+        let (engine, clock) = boot_codex_engine_from_records(&vm, Some(&row));
+        let seeded = seed_scheduler_from_codex_slots(&engine, [(vm, Some(row))], CLOCK_T0 as i64);
+        assert_eq!(seeded, 1);
+
+        // 1. After restart/promotion with >10m old credits, the 7d=100% gate blocks dispatch.
+        assert!(gate_reached(&engine));
+
+        let revalidator = CodexCooldownRevalidator::new(None);
+        let now_fn = || engine.now_ms() as i64;
+
+        // 2. Out-of-band refresh probes `/wham/usage`, pushes fresh credits, and reopens the slot.
+        let r1 = revalidator
+            .refresh_expiring_codex_credits_with(
+                &engine,
+                now_fn,
+                CREDITS_REFRESH_LEAD_MS,
+                CREDITS_REFRESH_MAX_PER_TICK,
+                |vm_id| {
+                    let eng = &engine;
+                    async move {
+                        let now = eng.now_ms();
+                        let (usage, credits) = refreshed_usage(now, 0.0, 100.0);
+                        push_persisted_quota_reading(
+                            eng,
+                            &vm_id,
+                            &usage,
+                            Some(&credits),
+                            now as i64,
+                        );
+                        json!({
+                            "ok": true,
+                            "usage": usage,
+                            "credits": credits,
+                            "fetched_at": now,
+                        })
+                    }
+                },
+            )
+            .await;
+        assert_eq!(r1["probed"], 1);
+        assert_eq!(r1["refreshed"], 1);
+        assert_eq!(r1["items"][0]["reason"], "credits_refreshed");
+        assert!(!gate_reached(&engine));
+
+        // 3. Immediately afterward the slot is fresh (>2m left) -> no redundant probe.
+        let r2 = revalidator
+            .refresh_expiring_codex_credits_with(
+                &engine,
+                now_fn,
+                CREDITS_REFRESH_LEAD_MS,
+                CREDITS_REFRESH_MAX_PER_TICK,
+                |_| async { panic!("fresh slot must not be probed") },
+            )
+            .await;
+        assert_eq!(r2["probed"], 0);
+
+        // 4. Advance 8.5 minutes (within the 2-minute proactive lead window): slot is still
+        //    admitted, and proactive renewal extends its TTL with zero 503 gap.
+        clock.advance_ms(8 * 60_000 + 30_000);
+        assert!(!gate_reached(&engine));
+        let r3 = revalidator
+            .refresh_expiring_codex_credits_with(
+                &engine,
+                now_fn,
+                CREDITS_REFRESH_LEAD_MS,
+                CREDITS_REFRESH_MAX_PER_TICK,
+                |vm_id| {
+                    let eng = &engine;
+                    async move {
+                        let now = eng.now_ms();
+                        let (usage, credits) = refreshed_usage(now, 0.0, 100.0);
+                        push_persisted_quota_reading(
+                            eng,
+                            &vm_id,
+                            &usage,
+                            Some(&credits),
+                            now as i64,
+                        );
+                        json!({
+                            "ok": true,
+                            "usage": usage,
+                            "credits": credits,
+                            "fetched_at": now,
+                        })
+                    }
+                },
+            )
+            .await;
+        assert_eq!(r3["probed"], 1);
+        assert_eq!(r3["refreshed"], 1);
+        assert!(!gate_reached(&engine));
+
+        // 5. Advance 8.5 minutes again; this time upstream reports credits exhausted -> gate
+        //    re-engages and subsequent ticks stop probing permanently.
+        clock.advance_ms(8 * 60_000 + 30_000);
+        let r4 = revalidator
+            .refresh_expiring_codex_credits_with(
+                &engine,
+                now_fn,
+                CREDITS_REFRESH_LEAD_MS,
+                CREDITS_REFRESH_MAX_PER_TICK,
+                |vm_id| {
+                    let eng = &engine;
+                    async move {
+                        let now = eng.now_ms();
+                        let (usage, _) = refreshed_usage(now, 0.0, 100.0);
+                        let exhausted = json!({
+                            "has_credits": false,
+                            "unlimited": false,
+                            "balance": "0",
+                            "fetched_at": now,
+                        });
+                        push_persisted_quota_reading(
+                            eng,
+                            &vm_id,
+                            &usage,
+                            Some(&exhausted),
+                            now as i64,
+                        );
+                        json!({
+                            "ok": true,
+                            "usage": usage,
+                            "credits": exhausted,
+                            "fetched_at": now,
+                        })
+                    }
+                },
+            )
+            .await;
+        assert_eq!(r4["probed"], 1);
+        assert_eq!(r4["refreshed"], 1);
+        assert_eq!(r4["items"][0]["reason"], "credits_exhausted");
+        assert!(gate_reached(&engine));
+
+        let r5 = revalidator
+            .refresh_expiring_codex_credits_with(
+                &engine,
+                now_fn,
+                CREDITS_REFRESH_LEAD_MS,
+                CREDITS_REFRESH_MAX_PER_TICK,
+                |_| async { panic!("exhausted slot must not be probed again") },
+            )
+            .await;
+        assert_eq!(r5["candidates"], 0);
+        assert_eq!(r5["probed"], 0);
+    }
+
+    #[tokio::test]
+    async fn credits_refresh_applies_backoff_on_probe_failure_and_retries_after_window() {
+        let (engine, clock) = boot_codex_engine_with_clock();
+        let (usage, credits) = refreshed_usage(CLOCK_T0, 0.0, 100.0);
+        push_persisted_quota_reading(&engine, "vm-test", &usage, Some(&credits), CLOCK_T0 as i64);
+        clock.advance_ms(11 * 60_000);
+        assert!(gate_reached(&engine));
+
+        let revalidator = CodexCooldownRevalidator::new(None);
+        let now_fn = || engine.now_ms() as i64;
+
+        let failed = revalidator
+            .refresh_expiring_codex_credits_with(
+                &engine,
+                now_fn,
+                CREDITS_REFRESH_LEAD_MS,
+                CREDITS_REFRESH_MAX_PER_TICK,
+                |_| async { json!({ "ok": false, "error": "probe_timeout" }) },
+            )
+            .await;
+        assert_eq!(failed["probed"], 1);
+        assert_eq!(failed["backoff"], 1);
+        assert_eq!(failed["items"][0]["action"], "backoff");
+        assert_eq!(failed["items"][0]["reason"], "probe_timeout");
+
+        // Within 120s backoff window: skipped without hammering upstream.
+        clock.advance_ms(60_000);
+        let skipped = revalidator
+            .refresh_expiring_codex_credits_with(
+                &engine,
+                now_fn,
+                CREDITS_REFRESH_LEAD_MS,
+                CREDITS_REFRESH_MAX_PER_TICK,
+                |_| async { panic!("slot under backoff must not be probed") },
+            )
+            .await;
+        assert_eq!(skipped["candidates"], 1);
+        assert_eq!(skipped["probed"], 0);
+
+        // After backoff elapses: retries and recovers.
+        clock.advance_ms(61_000);
+        let recovered = revalidator
+            .refresh_expiring_codex_credits_with(
+                &engine,
+                now_fn,
+                CREDITS_REFRESH_LEAD_MS,
+                CREDITS_REFRESH_MAX_PER_TICK,
+                |vm_id| {
+                    let eng = &engine;
+                    async move {
+                        let now = eng.now_ms();
+                        let (usage, credits) = refreshed_usage(now, 0.0, 100.0);
+                        push_persisted_quota_reading(
+                            eng,
+                            &vm_id,
+                            &usage,
+                            Some(&credits),
+                            now as i64,
+                        );
+                        json!({
+                            "ok": true,
+                            "usage": usage,
+                            "credits": credits,
+                            "fetched_at": now,
+                        })
+                    }
+                },
+            )
+            .await;
+        assert_eq!(recovered["probed"], 1);
+        assert_eq!(recovered["refreshed"], 1);
+        assert!(!gate_reached(&engine));
     }
 }

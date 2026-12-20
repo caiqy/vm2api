@@ -2,8 +2,29 @@ use super::SchedulerEngine;
 use crate::admission;
 use crate::node_state::TransientBanHold;
 use compact_str::CompactString;
+use scheduler_proto::{NodeKey, NodeType};
+
+/// A `codex_vm` slot whose 5h/7d window gate currently requires spendable credits to waive,
+/// whose last known credits reading reported spendable credits (`has_credits || unlimited`),
+/// and whose 10-minute credits TTL has already expired or will expire within the caller's
+/// `lead_ms` window.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodexCreditsRefreshCandidate {
+    pub vm_id: CompactString,
+    pub node_key: NodeKey,
+    pub credits_expires_at_ms: u64,
+    pub expired: bool,
+}
 
 impl SchedulerEngine {
+    /// A failed promotion read needs one full seed on the next healthy tick,
+    /// even if the slot configuration and the telemetry diff are unchanged.
+    pub fn set_codex_seed_pending(&self, key: &str, pending: bool) -> bool {
+        self.nodes
+            .get(key)
+            .is_some_and(|rt| std::mem::replace(&mut rt.inner.lock().codex_seed_pending, pending))
+    }
+
     /// Whether `node_key` is present in the current config snapshot. Telemetry for an
     /// unknown node is dropped by the scheduler anyway; the check lets callers bail out
     /// before pushing a fact onto a node the account no longer backs.
@@ -25,6 +46,77 @@ impl SchedulerEngine {
             return [None; 2];
         }
         st.quota_samples
+    }
+
+    pub fn codex_panel_samples(
+        &self,
+        key: &str,
+        account: &str,
+    ) -> [crate::node_state::CodexPanelSample; 2] {
+        use crate::node_state::CodexPanelSample;
+        let Some(rt) = self.nodes.get(key) else {
+            return Default::default();
+        };
+        let st = rt.inner.lock();
+        if st.quota_sample_account.as_deref() != Some(account) {
+            return Default::default();
+        }
+        let resets = [st.quota_reset_5h_at_ms, st.quota_reset_7d_at_ms];
+        let used = [st.quota_util_5h_pct, st.quota_util_7d_pct];
+        let pending = |index| {
+            matches!(
+                st.quota_reading_origin[index],
+                scheduler_proto::codex_quota::QuotaOrigin::Local(_)
+            )
+        };
+        std::array::from_fn(|i| CodexPanelSample {
+            // A promotion can replace a passive reading without adding a new traffic sample.
+            used: st.quota_reading_sampled_ms[i].map(|at| (used[i], at)),
+            reset: resets[i].zip(st.quota_reading_sampled_ms[i + 3]),
+            used_pending: pending(i),
+            reset_pending: pending(i + 3),
+        })
+    }
+
+    /// The node's passive Codex frame counter and per-field reading origins. Read right after a
+    /// frame was applied (under the caller's per-slot ordering lock), they name the fields that
+    /// frame installed: those whose origin is `Local` above the counter read before it.
+    pub fn codex_quota_origins(
+        &self,
+        node_key: &str,
+    ) -> (u64, [scheduler_proto::codex_quota::QuotaOrigin; 5]) {
+        self.nodes.get(node_key).map_or(Default::default(), |rt| {
+            let st = rt.inner.lock();
+            (st.quota_passive_gen, st.quota_reading_origin)
+        })
+    }
+
+    /// The write-behind committed, at row revision `rev`, the `applied` fields of an event whose
+    /// fields came from the node's passive frames `gens` (`0` = not from a frame of this node).
+    /// A field the node still holds from exactly that frame is now the committed row value: a
+    /// seed of the same or a newer revision may replace it on a tie (#4680 review P1-2). A later
+    /// frame keeps its own protection.
+    pub fn ack_codex_passive(
+        &self,
+        node_key: &str,
+        account: &str,
+        gens: [u64; 5],
+        applied: [bool; 5],
+        rev: Option<u64>,
+    ) {
+        use scheduler_proto::codex_quota::QuotaOrigin;
+        let Some(rt) = self.nodes.get(node_key) else {
+            return;
+        };
+        let mut st = rt.inner.lock();
+        if st.quota_sample_account.as_deref() != Some(account) {
+            return;
+        }
+        for (i, origin) in st.quota_reading_origin.iter_mut().enumerate() {
+            if applied[i] && gens[i] > 0 && *origin == QuotaOrigin::Local(gens[i]) {
+                *origin = rev.map_or(QuotaOrigin::Copy, QuotaOrigin::Row);
+            }
+        }
     }
 
     /// Helper for tests & observability to inspect current in-flight count on a node.
@@ -159,5 +251,68 @@ impl SchedulerEngine {
     /// Helper for tests to check poison tracker entry count.
     pub fn poison_tracker_len(&self) -> usize {
         self.poison_tracker.len()
+    }
+
+    /// Return `codex_vm` slots that rely on spendable credits to bypass an active 5h/7d quota
+    /// gate and whose credits TTL has expired or will expire within `lead_ms`.
+    ///
+    /// Slots with an active node-level cooldown stay under the cooldown revalidation path; slots
+    /// whose 5h/7d windows are below their gate or whose last credits reading was explicitly
+    /// non-spendable (`Some(false)`) are excluded.
+    pub fn codex_credits_refresh_candidates(
+        &self,
+        lead_ms: u64,
+    ) -> Vec<CodexCreditsRefreshCandidate> {
+        let now = self.now_ms();
+        let deadline = now.saturating_add(lead_ms);
+        let snap = self.config.load();
+        let mut out = Vec::new();
+        for cfg in &snap.raw.nodes {
+            if cfg.node_type != NodeType::CodexVm || !cfg.enabled {
+                continue;
+            }
+            if cfg.node_id.trim().is_empty() {
+                continue;
+            }
+            let Some(rt) = self.nodes.get(&cfg.node_key) else {
+                continue;
+            };
+            let st = rt.inner.lock();
+            if !st.schedulable
+                || st.permanent_unschedulable
+                || st.node_cooldown_until_ms > now
+                || st.temp_unschedulable_until_ms.is_some_and(|u| u > now)
+            {
+                continue;
+            }
+            if !admission::codex_quota_gate_needs_credits_waiver(
+                cfg,
+                Some(&st),
+                &snap.raw.codex_quota,
+                now,
+            ) {
+                continue;
+            }
+            let Some(exp_opt) = admission::codex_known_spendable_credits(cfg, Some(&st)) else {
+                continue;
+            };
+            let credits_expires_at_ms = exp_opt.unwrap_or(0);
+            if credits_expires_at_ms > deadline {
+                continue;
+            }
+            out.push(CodexCreditsRefreshCandidate {
+                vm_id: cfg.node_id.clone(),
+                node_key: cfg.node_key.clone(),
+                credits_expires_at_ms,
+                expired: credits_expires_at_ms <= now,
+            });
+        }
+        out.sort_by(|a, b| {
+            b.expired
+                .cmp(&a.expired)
+                .then_with(|| a.credits_expires_at_ms.cmp(&b.credits_expires_at_ms))
+                .then_with(|| a.node_key.cmp(&b.node_key))
+        });
+        out
     }
 }
