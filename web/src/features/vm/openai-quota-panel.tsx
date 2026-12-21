@@ -3,9 +3,9 @@ import { useMutation, useQueryClient } from '@tanstack/react-query'
 import type { Vm } from '@/types/panel-vm'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
-import { fmtUsd } from '@/lib/format'
+import { expiresAtToMs, fmtUsd } from '@/lib/format'
 import { cn } from '@/lib/utils'
-import { formatWindowSpend } from '@/lib/vm-usage'
+import { ESTIMATE_STATUS_ZH, formatWindowSpend } from '@/lib/vm-usage'
 import { Button } from '@/components/ui/button'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { dashboardQueryOptions } from '@/features/overview/queries'
@@ -37,7 +37,7 @@ export function OpenaiQuotaPanel({
   vm,
   now,
   cost5 = 0,
-  cost7 = 0,
+  cost7 = vm.window_7d_cost,
 }: {
   vm: Vm
   now: number
@@ -96,14 +96,16 @@ export function OpenaiQuotaPanel({
     <div className='grid gap-3'>
       <p className='m-0 text-xs text-muted-foreground'>Codex 额度</p>
       {vmWindows(vm, now).map((w) => {
+        const weekly =
+          w.key === '7d' && w.pct != null
+            ? weeklySpend(vm, cost7, w.pct, w.reset, now)
+            : null
         const hint =
           w.pct == null
             ? (w.note ?? '未探测')
             : w.key === '5h'
               ? quotaHint(vm.status_5h, cost5, vm.estimate_5h)
-              : w.key === '7d'
-                ? quotaHint(vm.status_7d, cost7, vm.estimate_7d)
-                : undefined
+              : weekly?.hint
         return (
           <div key={w.key} className='grid gap-1.5'>
             <Meter
@@ -111,6 +113,11 @@ export function OpenaiQuotaPanel({
               value={w.pct}
               hint={hint}
             />
+            {weekly?.note ? (
+              <p className='text-xs text-pretty text-muted-foreground'>
+                {weekly.note}
+              </p>
+            ) : null}
             <div className='text-[11px] text-muted-foreground'>
               {w.key} 重置 <ResetAt value={w.reset} now={now} />
             </div>
@@ -193,6 +200,69 @@ export function OpenaiQuotaPanel({
       />
     </div>
   )
+}
+
+// Keep the billing estimate strict. Only this readout may extrapolate the
+// priced portion of a covered week, never credits or another window's spend.
+function weeklySpend(
+  vm: Vm,
+  cost: number | undefined,
+  percent: number,
+  reset: unknown,
+  now: number
+): { hint: string; note?: string } {
+  const est = vm.estimate_7d
+  const spent = est?.spent_usd ?? cost
+  const status = vm.status_7d === 'ok' ? '' : vm.status_7d
+  const hint = (text: string) => [status, text].filter(Boolean).join(' · ')
+  const amount =
+    spent != null && Number.isFinite(spent) && spent >= 0
+      ? `已计价 ${fmtUsd(spent, 2)}`
+      : ''
+  const unavailable = (reason: string) => ({
+    hint: hint(amount),
+    note: `暂不估算周额度：${reason}`,
+  })
+  if (!est) return unavailable('等待本周计费数据')
+  const lowUsage = '已用不足 5%，达到 5% 后再估算'
+  if (est.status === 'low_usage') return unavailable(lowUsage)
+  if (est.status !== 'unpriced' && est.status !== 'ok') {
+    return unavailable(ESTIMATE_STATUS_ZH[est.status])
+  }
+  const ratio = est.used_ratio
+  const end = expiresAtToMs(reset)
+  if (
+    end <= now ||
+    (vm.reset_7d && expiresAtToMs(vm.reset_7d) !== end) ||
+    ratio == null ||
+    !Number.isFinite(ratio) ||
+    ratio > 1 ||
+    // The panel API rounds used_ratio to four decimal places.
+    Math.abs(ratio - percent / 100) > 0.00005 + Number.EPSILON
+  ) {
+    return unavailable('用量与计费窗口不一致，请刷新额度')
+  }
+  if (ratio < 0.05) return unavailable(lowUsage)
+  if (!Number.isFinite(est.spent_usd) || est.spent_usd <= 0) {
+    return unavailable('本周暂无已计价费用')
+  }
+  const partial = est.status === 'unpriced'
+  const total = partial ? est.spent_usd / ratio : est.total_usd
+  if (total == null || !Number.isFinite(total) || total < est.spent_usd) {
+    return unavailable('等待有效的计费数据')
+  }
+  const remaining = partial ? total - est.spent_usd : est.remaining_usd
+  if (remaining == null || !Number.isFinite(remaining) || remaining < 0) {
+    return unavailable('等待有效的计费数据')
+  }
+  return {
+    hint: hint(
+      `${amount} · 预计周总额 ${fmtUsd(total, 2)} · 预计剩余 ${fmtUsd(remaining, 2)}`
+    ),
+    note: partial
+      ? '部分请求未定价，仅按已计价费用折算，结果可能偏低。'
+      : undefined,
+  }
 }
 
 function quotaHint(

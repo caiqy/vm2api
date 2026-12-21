@@ -263,6 +263,109 @@ describe('OpenaiQuotaPanel and OpenaiQuotaActions', () => {
   })
 })
 
+describe('Codex weekly quota projections', () => {
+  const reset = new Date(NOW + 5 * 86_400_000).toISOString()
+  const estimate: NonNullable<Vm['estimate_7d']> = {
+    status: 'unpriced',
+    used_ratio: 0.22,
+    spent_usd: 406.66,
+    total_usd: null,
+    remaining_usd: null,
+    total_tokens: null,
+  }
+  function renderWeek(
+    changes: Partial<typeof estimate> = {},
+    overrides: Partial<Vm> = {}
+  ) {
+    return renderToStaticMarkup(
+      <OpenaiQuotaPanel
+        vm={makeVm({
+          utilization_7d: 0.22,
+          reset_7d: reset,
+          status_7d: 'ok',
+          estimate_7d: { ...estimate, ...changes },
+          ...overrides,
+        })}
+        cost7={999}
+        now={NOW}
+      />
+    )
+  }
+
+  it('uses the priced part of the same sample and discloses the gap', () => {
+    const html = renderWeek()
+    expect(html).toContain(
+      '已计价 $406.66 · 预计周总额 $1848.45 · 预计剩余 $1441.79'
+    )
+    expect(html).toContain('部分请求未定价')
+    expect(html).toContain('可能偏低')
+    expect(html).not.toContain(' / —')
+    expect(html).not.toContain('$999')
+    expect(html).not.toContain('5 小时已用')
+  })
+
+  it('keeps complete server estimates and a real zero remainder', () => {
+    const html = renderWeek({
+      status: 'ok',
+      total_usd: 1848.47,
+      remaining_usd: 1441.81,
+    })
+    expect(html).toContain('预计周总额 $1848.47 · 预计剩余 $1441.81')
+    expect(html).not.toContain('未定价')
+    expect(renderWeek({ used_ratio: 1 }, { utilization_7d: 1 })).toContain(
+      '预计剩余 $0'
+    )
+    expect(
+      renderWeek({ used_ratio: 0.05 }, { utilization_7d: 0.05 })
+    ).toContain('预计周总额')
+  })
+
+  it('explains insufficient samples without producing a dollar limit', () => {
+    for (const [status, reason] of [
+      ['low_usage', '不足 5%'],
+      ['log_gap', '日志未覆盖窗口'],
+      ['no_reset', '无重置时间'],
+      ['no_data', '无用量读数'],
+    ] as const) {
+      const html = renderWeek({ status })
+      expect(html).toContain(reason)
+      expect(html).not.toContain('预计周总额')
+      expect(html).not.toContain(' / —')
+    }
+    for (const spent_usd of [0, -1, NaN, Infinity]) {
+      expect(renderWeek({ spent_usd })).toContain('暂无已计价费用')
+    }
+    expect(renderWeek({}, { estimate_7d: undefined })).toContain(
+      '等待本周计费数据'
+    )
+  })
+
+  it('does not mix stale or inconsistent official readings with billing', () => {
+    const stale = renderWeek({}, { reset_7d: new Date(NOW).toISOString() })
+    expect(stale).toContain('待刷新')
+    expect(stale).not.toContain('预计周总额')
+    for (const used_ratio of [null, NaN, 0, 0.18, 1.01]) {
+      expect(renderWeek({ used_ratio })).not.toContain('预计周总额')
+    }
+    const changed = renderWeek(
+      {},
+      {
+        codex_usage: {
+          windows: [
+            {
+              id: '7d',
+              used_percent: 22,
+              reset_at: new Date(NOW + 3600_000).toISOString(),
+            },
+          ],
+        },
+      }
+    )
+    expect(changed).toContain('请刷新额度')
+    expect(changed).not.toContain('预计周总额')
+  })
+})
+
 describe('OpenAI 24h window rendering (#1744)', () => {
   it('renders 24 小时已用 in OpenaiQuotaPanel without fabricating 5h/7d meters', () => {
     const html = renderToStaticMarkup(
