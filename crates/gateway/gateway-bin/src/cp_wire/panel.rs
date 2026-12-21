@@ -646,7 +646,12 @@ pub(crate) fn apply_codex_samples(
                 reset = Value::Null;
             }
         }
-        snapshot[format!("{role}_window_minutes")] = json!(minutes);
+        let has_window = !pct.is_null() || !reset.is_null();
+        snapshot[format!("{role}_window_minutes")] = if has_window {
+            json!(minutes)
+        } else {
+            Value::Null
+        };
         snapshot[format!("{role}_used_percent")] = pct;
         snapshot[format!("{role}_reset_at")] = reset;
     }
@@ -702,10 +707,10 @@ impl vm2_panel::handlers::slots::SlotDataSource for FileSlotData {
                 let mut vm =
                     vm2_schedcfg::codex::merge_codex_runtime_into_vm(&val, rt.as_ref(), now);
                 if let Some(live) = &self.live {
-                    let account = vm2_schedcfg::codex::resolve_codex_account_session_key(&vm);
+                    let grant = vm2_schedcfg::codex::quota_grant(&vm);
                     let samples = live
                         .engine
-                        .codex_panel_samples(&format!("codex_vm:{id}"), &account);
+                        .codex_panel_samples(&format!("codex_vm:{id}"), &grant);
                     apply_codex_samples(&mut vm, samples, now);
                 }
                 out.push(vm);
@@ -1029,6 +1034,23 @@ pub fn apply_boot_logging(
     }
 }
 
+/// Resolve default per-key concurrency from live `routing.json` (`default_key_concurrency` →
+/// `default_max_per_account` → `20.0`).
+pub fn resolve_default_key_concurrency(routing: &Value) -> f64 {
+    for ptr in [
+        "/concurrency/default_key_concurrency",
+        "/concurrency/default_max_per_account",
+    ] {
+        if let Some(v) = routing.pointer(ptr).filter(|v| !v.is_null()) {
+            let n = vm2_store::jscompat_local::to_number(v);
+            if n.is_finite() && n > 0.0 {
+                return n;
+            }
+        }
+    }
+    20.0
+}
+
 /// Resolve `max_body_bytes` (default 128 MiB matching Node / `KIN_MAX_BODY`, falling back to
 /// `cfg_max_body_bytes` when larger or explicitly configured).
 pub fn resolve_panel_max_body_bytes(env: &vm2_core::EnvMap, cfg_max_body_bytes: usize) -> f64 {
@@ -1056,6 +1078,7 @@ pub fn resolve_panel_max_body_bytes(env: &vm2_core::EnvMap, cfg_max_body_bytes: 
 
 /// Inputs of [`build`].
 pub struct PanelInputs<'a> {
+    pub image_keys: Option<crate::proxy::GatewayDataPlane>,
     pub env: &'a vm2_core::EnvMap,
     pub project_root: PathBuf,
     pub data_dir: PathBuf,
@@ -1084,6 +1107,7 @@ pub struct PanelInputs<'a> {
     pub spec_registry: Arc<SpecRegistry>,
     pub host_memory: Arc<HostMemoryPressure>,
     pub risk: Arc<vm2_risk::writer::RiskWriter>,
+    pub distill_factory: Option<vm2_review::distill::DistillRules>,
     pub jev_builtins: Arc<vm2_review::jev::builtins::JevBuiltins>,
     pub jev_runtime: Arc<dyn vm2_panel::p5::JevRuntime>,
     pub jev_models: Arc<dyn vm2_panel::p5::JevModelLister>,
@@ -1262,18 +1286,20 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
         backup: Some(backup.clone()),
         routing: Some(i.routing.clone()),
         notify: Some(i.notify.clone()),
-        distill_factory: None,
+        distill_factory: i.distill_factory.clone(),
         evidence: Some(evidence_store(
             &i.data_dir,
             i.env,
             &i.routing_doc,
             Some(Arc::clone(&i.gateway_store.observability)),
+            Some(i.live_routing.clone()),
         )),
     });
 
     let gemini_inventory: Arc<std::sync::OnceLock<Arc<dyn vm2_gemini_admin::host_api::HostApi>>> =
         Arc::new(std::sync::OnceLock::new());
     let _ = gemini_inventory.set(i.gemini_host.clone());
+    let migration_registry = vm2_cluster::migration::Migrations::new();
     let p7 = Arc::new(vm2_panel::p7::P7Deps {
         store: i.store.clone(),
         slots: dir.clone(),
@@ -1297,6 +1323,7 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
                 i.engine.clone(),
                 i.host.routing.clone(),
                 i.host.env.clone(),
+                Arc::clone(&migration_registry),
             ),
             // Aligned with PG migration 030 (`created_by`, `created_by_role`).
             creator_columns: true,
@@ -1306,6 +1333,9 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
 
     // P10 full assembly.
     let mut p10 = vm2_panel::p10::P10Deps::new(&i.config_root);
+    if let Some(dp) = &i.image_keys {
+        p10.image_keys = Some(Arc::new(dp.clone()));
+    }
     p10.routing = Some(i.routing.clone());
     p10.pool_cache = usage.cache.clone();
     p10.slots = Arc::new(FileLegacySlots {
@@ -1485,11 +1515,19 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
             gateway_store: i.gateway_store.clone(),
             live: usage.live.clone(),
         });
+        let routing_for_keys = i.live_routing.clone();
+        data.live_default_key_concurrency = Some(Arc::new(move || {
+            resolve_default_key_concurrency(&routing_for_keys())
+        }));
         data
     })
     .ownership(Arc::new(SlotOwnership {
         vm_store: i.slots.vm_store.clone(),
         proxies: i.slots.proxies.clone(),
+    }))
+    .migrations(Arc::new(crate::cp_wire::p6::VmStoreMigrationGate {
+        store: i.slots.vm_store.clone(),
+        registry: migration_registry,
     }))
     .usage(usage)
     .managed_keys(Arc::new(DataPlaneManagedKeys(i.gateway_store.clone())))
@@ -1598,6 +1636,52 @@ mod quota_tests {
         }
     }
 
+    #[test]
+    fn apply_codex_samples_weekly_only_does_not_fabricate_5h_window_minutes() {
+        let now = 1_800_000_000_000.0;
+        let reset_7d_ms = now as u64 + 5 * 86_400_000;
+        let mut raw = json!({
+            "id": "vm-weekly",
+            "platform": "openai",
+            "codex": {
+                "has_access": true,
+                "usage": {
+                    "updated_at": now - 5_000.0,
+                    "windows": [
+                        {"id": "7d", "used_percent": 12, "window_minutes": 10080, "reset_at": "2027-01-17T00:00:00Z"}
+                    ]
+                }
+            }
+        });
+        let sample_7d = CodexPanelSample {
+            used: Some((19.0, now as u64)),
+            reset: Some((reset_7d_ms, now as u64)),
+            used_pending: true,
+            reset_pending: true,
+        };
+        apply_codex_samples(&mut raw, [CodexPanelSample::default(), sample_7d], now);
+
+        let usage = &raw["codex"]["usage"];
+        let windows = usage["windows"].as_array().expect("windows array");
+        assert_eq!(windows.len(), 1, "weekly-only must keep only 7d window");
+        assert_eq!(windows[0]["id"], json!("7d"));
+        assert_eq!(windows[0]["used_percent"], json!(19));
+        assert_eq!(windows[0]["window_minutes"], json!(10080));
+        assert_eq!(usage["limits"]["window_5h_minutes"], Value::Null);
+        assert_eq!(usage["limits"]["used_5h_percent"], Value::Null);
+        assert_eq!(usage["limits"]["reset_5h_at"], Value::Null);
+        assert_eq!(usage["limits"]["window_7d_minutes"], json!(10080));
+        assert_eq!(usage["limits"]["used_7d_percent"], json!(19));
+
+        let listed = summarize_vm(&raw, now);
+        assert_eq!(listed["utilization_5h"], Value::Null);
+        assert_eq!(listed["utilization_7d"], json!(0.19));
+        assert_eq!(
+            listed["codex_usage"]["windows"].as_array().unwrap().len(),
+            1
+        );
+    }
+
     #[tokio::test]
     async fn pg_codex_slot_runtime_list_by_ids_matches_per_slot_reads() {
         let Some(base_url) = ["VM2API_TEST_PG_URL", "TEST_PG_URL"].iter().find_map(|k| {
@@ -1658,6 +1742,10 @@ mod quota_tests {
                         extra: json!({ "seq": i }),
                         updated_at: "2026-12-18T10:00:00.000Z".into(),
                         ..Default::default()
+                    },
+                    &scheduler_proto::CodexGrant {
+                        account_key: format!("codex_vm:codex-{i}").into(),
+                        version: None,
                     },
                 )
                 .await

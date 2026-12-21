@@ -363,10 +363,13 @@ pub struct NodeMutable {
     /// official / control-plane copy. A persisted seed decides a same-time tie by it.
     pub quota_reading_origin: [QuotaOrigin; 5],
     /// Counter of the passive Codex frames this node applied (`QuotaOrigin::Local`).
+    pub codex_grant: Option<scheduler_proto::CodexGrant>,
     pub quota_passive_gen: u64,
     pub codex_seed_pending: bool,
     pub host_memory_pressure: bool,
     pub new_sessions_blocked: bool,
+    /// OpenAI Codex degraded-model restriction set by the `openai-degraded` plugin.
+    pub openai_degraded_restricted: bool,
     pub daily_sessions_used: u32,
     pub proxy_ready: bool,
     pub crag_license_ok: bool,
@@ -524,10 +527,12 @@ impl Default for NodeMutable {
             quota_reading_sampled_ms: [None; 5],
             quota_future_clamps: Default::default(),
             quota_reading_origin: [QuotaOrigin::Copy; 5],
+            codex_grant: None,
             quota_passive_gen: 0,
             codex_seed_pending: false,
             host_memory_pressure: false,
             new_sessions_blocked: false,
+            openai_degraded_restricted: false,
             daily_sessions_used: 0,
             proxy_ready: true,
             crag_license_ok: true,
@@ -774,6 +779,7 @@ impl NodeMutable {
             || self.quota_5h_fallback_expires_at_ms.is_some()
             || self.quota_7d_fallback_expires_at_ms.is_some()
             || self.quota_fable_7d_fallback_expires_at_ms.is_some()
+            || self.openai_degraded_restricted
         {
             f |= FLAG_COLD_INSPECT;
         }
@@ -1255,6 +1261,12 @@ impl NodeMutable {
             self.model_allowlist_live_authoritative = true;
             self.model_allowlist_live = v.clone().unwrap_or_default();
             became_freer = true;
+        }
+        if let Some(v) = upd.openai_degraded_restricted {
+            if self.openai_degraded_restricted && !v {
+                became_freer = true;
+            }
+            self.openai_degraded_restricted = v;
         }
         if let Some(groups) = &upd.model_group_quotas {
             if source == TelemetrySource::DataPlane {
@@ -1795,8 +1807,48 @@ impl NodeRuntimeState {
         now_ms: u64,
         account: Option<&CompactString>,
     ) -> bool {
-        self.apply_telemetry_checked(upd, control_plane_only, source, now_ms, account, || true)
+        self.apply_telemetry_checked(upd, control_plane_only, source, now_ms, account, |_| true)
             .unwrap_or(false)
+    }
+
+    pub(crate) fn bind_codex_grant(&self, grant: scheduler_proto::CodexGrant) {
+        let mut st = self.inner.lock();
+        if let Some(previous) = &st.codex_grant
+            && (previous.version != grant.version
+                || (previous.account_key != grant.account_key
+                    && quota_account(&previous.account_key).is_some()))
+        {
+            // An empty seed is still a generation change. Keep the frame counter monotonic
+            // so an acknowledgement in flight can never match the new occupant's first frame.
+            st.quota_samples = [None; 2];
+            st.quota_reading_sampled_ms = [None; 5];
+            st.quota_future_clamps = Default::default();
+            st.quota_reading_origin = [QuotaOrigin::Copy; 5];
+            st.quota_sample_account = None;
+            st.codex_seed_pending = false;
+            st.permanent_unschedulable = false;
+            st.permanent_reason = None;
+            st.node_cooldown_until_ms = 0;
+            st.node_cooldown_reason = None;
+            st.node_cooldown_step = 0;
+            st.model_cooldowns.clear();
+            st.model_group_cooldowns.clear();
+            if st.dataplane_locked_unschedulable {
+                st.clear_credential_lock();
+            }
+            st.quota_util_5h_pct = 0.0;
+            st.quota_util_7d_pct = 0.0;
+            st.quota_reset_5h_at_ms = None;
+            st.quota_reset_7d_at_ms = None;
+            st.quota_5h_fallback_expires_at_ms = None;
+            st.quota_7d_fallback_expires_at_ms = None;
+            st.has_spendable_credits_live = None;
+            st.codex_credits_balance = None;
+            st.codex_credits_expires_at_ms = None;
+            st.dataplane_reported_codex_credits = false;
+            st.sync_fast(&self.fast);
+        }
+        st.codex_grant = Some(grant);
     }
 
     pub(crate) fn apply_telemetry_checked(
@@ -1806,12 +1858,12 @@ impl NodeRuntimeState {
         source: TelemetrySource,
         now_ms: u64,
         account: Option<&CompactString>,
-        still_current: impl FnOnce() -> bool,
+        still_current: impl FnOnce(&NodeMutable) -> bool,
     ) -> Option<bool> {
         let mut st = self.inner.lock();
         // A slot can be reassigned while a response waits for this lock. Validate
         // against the live snapshot here, before changing any admission fields.
-        if !still_current() {
+        if !still_current(&st) {
             return None;
         }
         let official = upd.quota_official_probe == Some(true);

@@ -9,6 +9,8 @@
 mod action_common;
 mod codex_ops;
 mod image_bridge;
+mod image_only;
+pub(crate) use image_only::ImageRequest;
 mod image_params;
 mod image_routes;
 pub use image_routes::{ImageRouteError, validate_and_save_image_policy};
@@ -36,6 +38,8 @@ use action_common::{
 };
 
 pub use codex_ops::handle_alpha_search;
+#[cfg(test)]
+pub(crate) use codex_ops::observe_image_response;
 use codex_ops::{
     CodexAccountOpSpec, execute_codex_account_op_stream_with_failover,
     execute_codex_account_op_with_failover,

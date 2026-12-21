@@ -227,6 +227,7 @@ pub(super) struct DispatchedAttemptMeta {
     pub(super) persona_hide: Option<PersonaHideConfig>,
     pub(super) persona_mask: Option<PersonaResponseMaskConfig>,
     pub(super) codex_interrupt_transport: Option<super::stream_tasks::CodexInterruptTransport>,
+    pub(super) codex_kernel_account: Option<gateway_platform::codex_oauth::CodexKernelAccount>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -255,6 +256,7 @@ pub(super) struct UnifiedUsageLogMeta {
     pub(super) outbound_capture: Option<DebugOutboundCapture>,
     pub(super) response_capture: Option<DebugResponseCapture>,
     pub(super) intercept: Option<String>,
+    pub(super) codex_degradation: Option<crate::codex_degraded::CodexDegradedObservation>,
 }
 
 pub(super) fn committed_stream_log_outcome(
@@ -586,6 +588,10 @@ pub(super) async fn record_usage_and_billing_impl(
                 upstream_type: None,
                 final_state: Some(final_state.to_owned()),
                 error_code: meta.error_code,
+                error_details: meta
+                    .codex_degradation
+                    .as_ref()
+                    .and_then(|obs| obs.merge_into_error_details_json(None)),
                 input_tokens: in_tok as i64,
                 output_tokens: out_tok as i64,
                 cache_read_tokens: cache_read as i64,
@@ -660,7 +666,11 @@ pub(super) async fn record_usage_and_billing_impl(
                         inbound_body: inbound_val,
                         outbound: meta.outbound_capture,
                         response: meta.response_capture,
-                        hop_meta: None,
+                        hop_meta: meta.codex_degradation.as_ref().map(|obs| {
+                            serde_json::json!({
+                                "codex_degradation": obs.signals_json(),
+                            })
+                        }),
                     },
                 ));
             }
@@ -849,6 +859,10 @@ impl FailoverRunner {
                 headers,
                 body_rx: rx,
                 selected_node: None,
+                response_metadata: super::ResponseMetadata {
+                    api_key_id: ctx.api_key.id.clone(),
+                    ..Default::default()
+                },
                 cancel_token: None,
             }));
         }
