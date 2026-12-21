@@ -1,7 +1,7 @@
 import type { MainPoolKind, PoolAvailabilityState } from '@/types/panel-pools'
 import type { Vm } from '@/types/panel-vm'
 import type { StatusTone } from '@/types/status'
-import { pct } from '@/lib/format'
+import { expiresAtToMs, pct } from '@/lib/format'
 import { geminiAccountStatus } from '@/lib/gemini-account-status'
 import {
   verdictPrimaryView,
@@ -97,11 +97,34 @@ export function fablePlanDenied(
   return st === 403 || /permission/i.test(err)
 }
 
+// 新版 Codex 即使暂无额度快照也会返回 quota_updated_at: null。
+// 旧版 refreshed_at 可能是额度采样，只有生命周期能证明凭证真的刷新过。
+export function credentialRefreshMs(
+  vm: Vm,
+  lifecycle = vm.credential_lifecycle
+): number {
+  const recorded = expiresAtToMs(lifecycle?.last_refreshed_at)
+  if (!isCodexVm(vm)) return Math.max(expiresAtToMs(vm.refreshed_at), recorded)
+  return 'quota_updated_at' in vm
+    ? expiresAtToMs(vm.refreshed_at) || recorded
+    : recorded
+}
+
+export function credentialExpiryMs(vm: Vm): number {
+  const worker = expiresAtToMs(vm.worker_credential?.expires_at)
+  const slot = expiresAtToMs(vm.expires_at)
+  return isCodexVm(vm) && 'quota_updated_at' in vm
+    ? slot || worker
+    : worker || slot
+}
+
 function probeOlderThanRefresh(vm: Vm): boolean {
   const probeAt = Date.parse(
     String(vm.last_probe?.at || vm.fable?.probed_at || '')
   )
-  const refreshedAt = Date.parse(String(vm.refreshed_at || ''))
+  const refreshedAt = isCodexVm(vm)
+    ? credentialRefreshMs(vm)
+    : expiresAtToMs(vm.refreshed_at)
   return (
     Number.isFinite(probeAt) &&
     Number.isFinite(refreshedAt) &&
@@ -252,11 +275,8 @@ function transportFailTone(): StatusTone {
 export function credExpiry(vm: Vm): StatusTone & { ms: number | null } {
   if (!vm.has_token)
     return { cls: 'none', key: 'none', text: '无凭证', ms: null }
-  const worker = vm.worker_credential || {}
-  const raw = worker.expires_at || vm.expires_at
-  const ms = typeof raw === 'number' ? raw : Date.parse(String(raw || ''))
-  if (!Number.isFinite(ms))
-    return { cls: 'ok', key: 'ok', text: '有效', ms: null }
+  const ms = credentialExpiryMs(vm)
+  if (!ms) return { cls: 'ok', key: 'ok', text: '有效', ms: null }
   const left = ms - Date.now()
   if (left <= 0) return { cls: 'bad', key: 'bad', text: '已过期', ms }
   if (left < 60 * 60 * 1000)
@@ -1337,19 +1357,17 @@ export function vmFailedAt(vm: Vm): number {
   // 死号会一直显示「刚刚」。
   const recorded = Date.parse(String(vm.unschedulable_at || ''))
   if (Number.isFinite(recorded)) return recorded
-  const stamps: unknown[] = [
-    vm.last_probe?.at,
-    vm.refreshed_at,
-    vm.worker_credential?.expires_at,
-    vm.expires_at,
-  ]
-  let max = 0
-  for (const raw of stamps) {
-    if (raw == null) continue
-    const ms = typeof raw === 'number' ? raw : Date.parse(String(raw))
-    if (Number.isFinite(ms) && ms > max) max = ms
-  }
-  return max
+  const codex = isCodexVm(vm)
+  return Math.max(
+    expiresAtToMs(vm.last_probe?.at),
+    codex ? credentialRefreshMs(vm) : expiresAtToMs(vm.refreshed_at),
+    codex
+      ? credentialExpiryMs(vm)
+      : Math.max(
+          expiresAtToMs(vm.worker_credential?.expires_at),
+          expiresAtToMs(vm.expires_at)
+        )
+  )
 }
 
 export function healthScore(vms: Vm[]): number {

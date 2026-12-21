@@ -3,9 +3,9 @@ import { useMutation, useQueryClient } from '@tanstack/react-query'
 import type { Vm } from '@/types/panel-vm'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
-import { fmtExpiresAt } from '@/lib/format'
 import {
   formatLocalCalendarDate,
+  resolveSubscriptionExpiry,
   shiftCalendarDate,
   subscriptionDateInputValue,
 } from '@/lib/subscription-expiry'
@@ -235,8 +235,8 @@ export function SubscriptionExpiryDialog({
     else setDateValue(value)
   }
   const trimmedDate = date.trim()
-  const oauthUntil =
-    isCodexVm(vm) && !vm.gemini ? vm.chatgpt_subscription_active_until : null
+  const codex = isCodexVm(vm) && !vm.gemini
+  const current = codex ? resolveSubscriptionExpiry(vm) : null
 
   const applyPreset = (days: number) => {
     const today = formatLocalCalendarDate(new Date())
@@ -287,10 +287,10 @@ export function SubscriptionExpiryDialog({
             </Button>
           ))}
         </div>
-        {oauthUntil ? (
+        {codex ? (
           <p className='text-xs text-muted-foreground'>
-            凭证自动读取（OAuth id_token）：{fmtExpiresAt(oauthUntil)}
-            。手工设置会优先展示；清除后恢复自动读取。
+            {current ? `${current.sourceLabel}：${current.detailText}。` : null}
+            手工日期优先展示，清除后恢复自动读取。修改日期不会续订套餐。
           </p>
         ) : (
           <p className='text-xs text-muted-foreground'>

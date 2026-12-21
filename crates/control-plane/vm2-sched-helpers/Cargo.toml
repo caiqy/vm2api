@@ -9,6 +9,7 @@ description = "Pure (0 DB) slot, quota, schedule-level, time-zone, kernel-health
 
 [dependencies]
 bytes.workspace = true
+chrono.workspace = true
 dashmap.workspace = true
 flate2.workspace = true
 http.workspace = true

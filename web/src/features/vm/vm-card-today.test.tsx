@@ -71,6 +71,42 @@ describe('VM card today cost wording', () => {
     expect(row).not.toContain('有请求时长')
   })
 
+  it('shows all four Codex times and uses the worker expiry on legacy panels', () => {
+    const codex: Vm = {
+      ...vm,
+      platform: 'openai',
+      has_token: true,
+      subscription_expires_source: 'openai',
+      subscription_expires_at: '2027-01-15',
+      chatgpt_subscription_active_until: '2026-11-15',
+      worker_credential: { expires_at: '2026-12-20T01:00:00Z' },
+      expires_at: Date.parse('2026-12-30T01:00:00Z'),
+      refreshed_at: '2026-12-20T02:00:00Z',
+    }
+    const sample = Date.parse('2026-12-21T03:00:00Z')
+    const renderCard = (slot: Vm) =>
+      render(<VmDetailCard vm={slot} onOpenChange={() => undefined} />)
+    const card = renderCard({ ...codex, quota_updated_at: sample })
+    const worker = new Date('2026-12-20T01:00:00Z').toLocaleString()
+    const refreshed = new Date('2026-12-20T02:00:00Z').toLocaleString()
+    const expires = new Date('2026-12-30T01:00:00Z').toLocaleString()
+    expect(card).toContain('订阅到期')
+    expect(card).toContain('OpenAI 订阅接口')
+    expect(card).toContain('2027-01-15')
+    expect(card).not.toContain('2026-11-15')
+    expect(card).toContain('Access Token 到期')
+    expect(card).toContain(expires)
+    expect(card).not.toContain(worker)
+    expect(card).toContain('凭证刷新')
+    expect(card).toContain(refreshed)
+    expect(card).toContain('额度采样')
+    expect(card).toContain(new Date(sample).toLocaleString())
+    const legacy = renderCard(codex)
+    expect(legacy).toContain(worker)
+    expect(legacy).not.toContain(expires)
+    expect(legacy).not.toContain(refreshed)
+  })
+
   it('shows account lifetime cost and tokens while keeping seven-day requests', () => {
     const html = render(
       <VmDetailCard

@@ -33,6 +33,7 @@ import {
   accountStatus,
   claudeTier,
   credExpiry,
+  credentialExpiryMs,
   poolStatus,
   restrictionCopy,
   seatTitle,
@@ -63,6 +64,7 @@ import { ActiveVmBadge } from '@/features/vm/active-vm-badge'
 import { AutoStopBadge } from '@/features/vm/auto-stop-badge'
 import { restrictionTitle } from '@/features/vm/clear-restriction'
 import { CredentialLifecycleStrip } from '@/features/vm/credential-lifecycle-panel'
+import { codexAccountTimes } from '@/features/vm/detail-events'
 import {
   Field,
   VmLifetimeMetric,
@@ -244,12 +246,19 @@ function CardBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
                 {slotRawEmail(vm) || '-'}
               </span>
             </Field>
-            <Field label='过期' compact>
+            <Field label={codex ? 'Access Token 到期' : '过期'} compact>
               <StatusMark tone={credExpiry(vm)} variant='pill' />{' '}
               <span className='text-xs text-muted-foreground'>
-                {fmtExpiresAt(vm.expires_at)}
+                {fmtExpiresAt(credentialExpiryMs(vm))}
               </span>
             </Field>
+            {codex
+              ? codexAccountTimes(vm).map(({ label, value }) => (
+                  <Field key={label} label={label} compact>
+                    {value}
+                  </Field>
+                ))
+              : null}
             <Field label='订阅到期' compact>
               <span className='flex flex-wrap items-center gap-1.5 text-xs'>
                 <span
@@ -268,7 +277,7 @@ function CardBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
                 </span>
                 {subExpiry ? (
                   <span className='rounded bg-muted px-1 py-0.5 text-[10px] text-muted-foreground'>
-                    {subExpiry.source === 'manual' ? '手工' : '凭证'}
+                    {subExpiry.sourceLabel}
                   </span>
                 ) : null}
                 {admin && actions.openSubscriptionExpiry ? (

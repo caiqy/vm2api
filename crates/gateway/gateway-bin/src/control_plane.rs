@@ -1232,6 +1232,16 @@ impl ControlPlaneRuntime {
         }
 
         if !self.crs_mock {
+            let cp = Arc::clone(&self.cp_routes);
+            handles.push(tokio::spawn(async move {
+                // Managed like the other leader jobs: promotion starts it, draining aborts it.
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                loop {
+                    crate::cp_routes::vm_codex::subscription::refresh_due(&cp).await;
+                    tokio::time::sleep(Duration::from_secs(30 * 60)).await;
+                }
+            }));
+
             let subscription = Arc::clone(&self.host.subscription);
             handles.push(tokio::spawn(async move {
                 if let Err(e) = subscription.recover(false).await {

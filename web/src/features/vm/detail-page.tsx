@@ -72,6 +72,7 @@ import {
   accountUsable,
   claudeTier,
   credExpiry,
+  credentialExpiryMs,
   isRestrictedSchedule,
   poolStatus,
   proxyNamedLabel,
@@ -147,6 +148,7 @@ import { CredentialLifecyclePanel } from '@/features/vm/credential-lifecycle-pan
 import { kernelRouteLabel } from '@/features/vm/dataplane-contract'
 import {
   buildVmRecentEvents,
+  codexAccountTimes,
   type SessionTestRecord,
 } from '@/features/vm/detail-events'
 import {
@@ -1253,19 +1255,24 @@ export function VmDetailBody({
                     value={credType === 'none' ? '—' : credTypeLabel(credType)}
                   />
                   <KvRow
-                    label='凭据有效至'
+                    label={gpt ? 'Access Token 到期' : '凭据有效至'}
                     value={
-                      <span className='inline-flex items-center gap-1.5'>
+                      <span className='inline-flex flex-wrap items-center justify-end gap-1.5'>
                         <StatusMark tone={credExpiry(vm)} variant='pill' />
-                        <span>{fmtExpiresAt(vm.expires_at)}</span>
+                        <span>{fmtExpiresAt(credentialExpiryMs(vm))}</span>
                       </span>
                     }
                   />
+                  {gpt
+                    ? codexAccountTimes(vm, acc, lifecycle).map((row) => (
+                        <KvRow key={row.label} {...row} />
+                      ))
+                    : null}
                   <KvRow
                     label='订阅到期'
                     value={
                       subExpiry
-                        ? `${subExpiry.detailText} · ${subExpiry.source === 'manual' ? '手工' : '凭证'}`
+                        ? `${subExpiry.detailText} · ${subExpiry.sourceLabel}`
                         : '—'
                     }
                   />

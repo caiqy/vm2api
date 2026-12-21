@@ -17,7 +17,7 @@
 //! 5. Hot-configurable via `routing.quota_cooldown_revalidation` and strictly Leader-only.
 
 use crate::cp_routes::CpRoutesState;
-use crate::cp_routes::vm_codex::query_quota_for_grant;
+use crate::cp_routes::vm_codex::{query_openai_quota_for_slot, query_quota_for_grant};
 use compact_str::CompactString;
 use gateway_upstream::quota_headers::CodexCreditsHeaders;
 use parking_lot::Mutex;

@@ -483,6 +483,80 @@ fn normalize_subscription_account_key(v: Option<&Value>) -> Option<String> {
     })
 }
 
+/// OpenAI identity on a `vm.codex` or a kernel credential row. An email can
+/// refer to more than one ChatGPT workspace and is not an account identifier.
+pub fn codex_account_id(cx: &Value) -> Option<&str> {
+    ["chatgpt_account_id", "account_id"]
+        .into_iter()
+        .find_map(|key| {
+            cx.get(key)?
+                .as_str()
+                .map(str::trim)
+                .filter(|id| !id.is_empty() && !id.contains('@') && id.len() <= 254)
+        })
+}
+
+/// Use the same key when saving a manual date and resolving it after an account switch.
+pub fn subscription_account_key(vm: &Value) -> Option<String> {
+    if is_codex_vm_val(vm) {
+        return codex_account_id(vm.get("codex")?).map(str::to_owned);
+    }
+    let c = vm.get("claude");
+    [at(c, "account_uuid"), at(c, "email"), vm.get("email")]
+        .into_iter()
+        .find_map(normalize_subscription_account_key)
+}
+
+/// A subscription period is an absolute instant, not a date or a local time.
+pub fn normalize_subscription_until(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if !matches!(s.as_bytes().get(10), Some(b'T' | b't')) {
+        return None;
+    }
+    let utc = chrono::DateTime::parse_from_rfc3339(s).ok()?.to_utc();
+    Some(utc.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+}
+
+fn openai_subscription_until(cx: &Value) -> Option<String> {
+    let snapshot = cx.get("subscription_snapshot")?;
+    if snapshot.get("account_id")?.as_str()?.trim() != codex_account_id(cx)? {
+        return None;
+    }
+    normalize_subscription_until(snapshot.get("active_until")?.as_str()?)
+}
+
+/// Both the panel and scheduler must keep the original OAuth claim separate
+/// from the date selected for display. Legacy unbound manual dates still win.
+pub fn effective_subscription_expiry(vm: &Value, is_codex: bool) -> (Value, Value, Value) {
+    let cx = vm.get("codex").filter(|_| is_codex);
+    let oauth = if is_codex {
+        or_null(&[
+            at(cx, "chatgpt_subscription_active_until"),
+            vm.get("chatgpt_subscription_active_until"),
+        ])
+    } else {
+        Value::Null
+    };
+    if let Some(manual) = vm
+        .get("subscription_expires_at")
+        .and_then(Value::as_str)
+        .map(trim)
+        .filter(|s| !s.is_empty())
+    {
+        let saved = normalize_subscription_account_key(vm.get("subscription_expires_account"));
+        if saved.is_none() || saved == subscription_account_key(vm) {
+            return (json!(manual), json!("manual"), oauth);
+        }
+    }
+    if let Some(until) = cx.and_then(openai_subscription_until) {
+        return (json!(until), json!("openai"), oauth);
+    }
+    if !oauth.is_null() {
+        return (oauth.clone(), json!("oauth"), oauth);
+    }
+    (Value::Null, Value::Null, Value::Null)
+}
+
 fn credential_mode(raw: Option<&Value>) -> &'static str {
     let s = trim(&string_or_empty(raw)).to_lowercase().replace('_', "-");
     match s.as_str() {
@@ -850,38 +924,7 @@ pub fn summarize_vm_with_routing(vm: &Value, now: f64, routing: Option<&Value>) 
     } else {
         Value::Null
     };
-    let manual_at = match vm.get("subscription_expires_at") {
-        Some(Value::String(s)) if !trim(s).is_empty() => Some(trim(s).to_owned()),
-        _ => None,
-    };
-    let saved = normalize_subscription_account_key(vm.get("subscription_expires_account"));
-    let oauth_sub_until = if is_codex {
-        or_null(&[
-            at(cx, "chatgpt_subscription_active_until"),
-            vm.get("chatgpt_subscription_active_until"),
-        ])
-    } else {
-        Value::Null
-    };
-    let live_key = if is_codex {
-        [
-            at(cx, "chatgpt_account_id"),
-            at(cx, "account_id"),
-            at(cx, "email"),
-            vm.get("email"),
-        ]
-        .iter()
-        .find_map(|v| normalize_subscription_account_key(*v))
-    } else {
-        [at(c, "account_uuid"), at(c, "email"), vm.get("email")]
-            .iter()
-            .find_map(|v| normalize_subscription_account_key(*v))
-    };
-    let (sub_at, sub_src) = match manual_at {
-        Some(m) if saved.is_none() || live_key == saved => (json!(m), json!("manual")),
-        _ if !oauth_sub_until.is_null() => (oauth_sub_until.clone(), json!("oauth")),
-        _ => (Value::Null, Value::Null),
-    };
+    let (sub_at, sub_src, oauth_sub_until) = effective_subscription_expiry(vm, is_codex);
     let has_token = if is_codex {
         has_access_presence(cx) || truthy(at(cx, "has_token")) || truthy(vm.get("has_token"))
     } else {
@@ -1090,15 +1133,20 @@ pub fn summarize_vm_with_routing(vm: &Value, now: f64, routing: Option<&Value>) 
         .set(
             "refreshed_at",
             if is_codex {
-                or_null(&[
-                    path(cx, &["usage", "snapshot", "updated_at"]),
-                    path(cx, &["usage", "updated_at"]),
-                    at(cx, "refreshed_at"),
-                    vm.get("refreshed_at"),
-                ])
+                or_null(&[at(cx, "refreshed_at"), vm.get("refreshed_at")])
             } else {
                 or_null(&[at(c, "refreshed_at")])
             },
+        )
+        .opt(
+            "quota_updated_at",
+            is_codex.then(|| {
+                or_null(&[
+                    at(cx, "quota_updated_at"),
+                    codex_usage.pointer("/snapshot/updated_at"),
+                    codex_usage.get("updated_at"),
+                ])
+            }),
         )
         .set(
             "oauth_source",
@@ -1539,4 +1587,53 @@ pub fn runtime_kind(vm: &Value) -> &'static str {
 /// `isProRateLimitTier` re-export for the enrich layer.
 pub fn is_pro_tier(v: Option<&Value>) -> bool {
     is_pro_rate_limit_tier(v)
+}
+
+#[cfg(test)]
+mod subscription_tests {
+    use super::*;
+
+    #[test]
+    fn codex_subscription_is_account_bound_and_preserves_the_oauth_claim() {
+        let oauth = "2026-12-01T00:00:00Z";
+        let mut vm = json!({
+            "platform": "openai", "codex": {
+                "account_id":"a", "email":"a@example.invalid", "chatgpt_subscription_active_until":oauth,
+                "subscription_snapshot":{"account_id":"a", "active_until":"2027-01-01T08:00:00+08:00"}
+            }
+        });
+        let check = |vm: &Value, source: &str, until: &str| {
+            let summary = summarize_vm(vm, 0.0);
+            assert_eq!(summary["chatgpt_subscription_active_until"], oauth);
+            assert_eq!(summary["subscription_expires_source"], source);
+            assert_eq!(summary["subscription_expires_at"], until);
+            assert_eq!(summary.get("quota_updated_at"), Some(&Value::Null));
+        };
+        check(&vm, "openai", "2027-01-01T00:00:00.000Z");
+        vm["subscription_expires_at"] = json!("2027-02-01");
+        check(&vm, "manual", "2027-02-01"); // legacy unbound
+        vm["subscription_expires_account"] = json!(subscription_account_key(&vm));
+        check(&vm, "manual", "2027-02-01");
+        vm["subscription_expires_account"] = json!("b");
+        check(&vm, "openai", "2027-01-01T00:00:00.000Z");
+        vm["codex"]["chatgpt_account_id"] = json!("c");
+        check(&vm, "oauth", oauth);
+        vm["codex"]["chatgpt_account_id"] = Value::Null;
+        vm["codex"]["account_id"] = Value::Null;
+        vm["codex"]["subscription_snapshot"]["account_id"] = json!("a@example.invalid");
+        check(&vm, "oauth", oauth);
+    }
+
+    #[test]
+    fn subscription_requires_a_real_timestamp_with_offset() {
+        for raw in [
+            "",
+            "2026-01-01",
+            "2026-02-29T00:00:00Z",
+            "2026-01-01T00:00:00",
+            "2026-01-01T00:00:00+25:00",
+        ] {
+            assert!(normalize_subscription_until(raw).is_none(), "{raw}");
+        }
+    }
 }

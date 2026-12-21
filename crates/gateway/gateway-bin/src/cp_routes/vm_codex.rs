@@ -44,6 +44,8 @@ use vm2_slot::json_bridge::{from_serde, to_serde};
 use vm2_slot::vm_file::{Patch, is_valid_vm_id};
 use vm2_store::repos::codex_slot_runtime::CodexSlotRuntimeRecord;
 
+pub(crate) mod subscription;
+
 pub const CHATGPT_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
 pub const CHATGPT_RESET_CREDITS_URL: &str =
     "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits";
@@ -268,6 +270,26 @@ pub fn codex_credentials_path(project_root: &Path, vm_id: &str) -> PathBuf {
         .join("vms")
         .join(vm_id)
         .join("codex-credentials.json")
+}
+
+/// UI and billing reads must not follow a slot symlink or select another
+/// account from the history. The shared kernel owns the active row.
+pub(crate) fn active_codex_credential(dir: &Path, vm_id: &str, owner: &str) -> Option<Value> {
+    if !is_valid_vm_id(vm_id) {
+        return None;
+    }
+    let slot = dir.join(vm_id);
+    let path = slot.join("codex-credentials.json");
+    if slot.is_symlink()
+        || !path
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file() && m.len() <= 1_048_576)
+    {
+        return None;
+    }
+    let mut doc: Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    let row = doc.pointer_mut("/accounts/0")?.take();
+    (vm2_sched_helpers::panel::slots::summary::codex_account_id(&row) == Some(owner)).then_some(row)
 }
 
 pub fn read_codex_accounts(project_root: &Path, vm_id: &str) -> Vec<Value> {

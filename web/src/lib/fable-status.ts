@@ -1,6 +1,6 @@
 import type { Dashboard } from '@/types/panel-overview'
 import type { StatusTone } from '@/types/status'
-import { fmtCountdown, pct } from '@/lib/format'
+import { expiresAtToMs, fmtCountdown, pct } from '@/lib/format'
 import { fablePlanDenied, windowLimited } from '@/lib/vm-status'
 
 /**
@@ -31,22 +31,7 @@ function relMs(ms: number): string {
   return `${Math.round(s / 86400)}d`
 }
 
-/** 重置/过期时间统一转 ms：秒级 epoch、毫秒 epoch、日期串都收。 */
-export function expiresAtToMs(v: unknown): number {
-  if (v == null || v === '') return 0
-  if (typeof v === 'number' && Number.isFinite(v)) {
-    return v < 10_000_000_000 ? v * 1000 : v
-  }
-  const str = String(v).trim()
-  if (!str) return 0
-  if (/^\d+(\.\d+)?$/.test(str)) {
-    const n = Number(str)
-    if (!Number.isFinite(n) || n <= 0) return 0
-    return n < 10_000_000_000 ? n * 1000 : n
-  }
-  const parsed = Date.parse(str)
-  return Number.isFinite(parsed) ? parsed : 0
-}
+export { expiresAtToMs }
 
 /**
  * 重置倒计时（分钟精度）。无重置时间返回 null（调用方不占位）；

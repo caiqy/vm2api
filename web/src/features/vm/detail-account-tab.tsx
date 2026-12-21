@@ -20,7 +20,7 @@ import {
   REMOTE_UNSUPPORTED_TEXT,
   slotRawEmail,
 } from '@/lib/vm-kind'
-import { claudeTier, credExpiry } from '@/lib/vm-status'
+import { claudeTier, credExpiry, credentialExpiryMs } from '@/lib/vm-status'
 import { useNow } from '@/hooks/use-now'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
@@ -38,6 +38,7 @@ import { ConvertOauthToSetupButton } from '@/features/vm/convert-oauth-button'
 import { CredentialEditorButton } from '@/features/vm/credential-editor'
 import { CredentialLifecyclePanel } from '@/features/vm/credential-lifecycle-panel'
 import { CredentialPanel } from '@/features/vm/credential-panel'
+import { codexAccountTimes } from '@/features/vm/detail-events'
 import { Field, Meter } from '@/features/vm/detail-section-primitives'
 import type { VmTodayCounts } from '@/features/vm/detail-today'
 import { OfficialCcCard } from '@/features/vm/official-cc-card'
@@ -197,7 +198,7 @@ export function VmAccountTab(props: VmAccountTabProps) {
                   </span>
                   {subExpiry ? (
                     <span className='rounded bg-muted px-1 py-0.5 text-[10px] text-muted-foreground'>
-                      {subExpiry.source === 'manual' ? '手工' : '凭证'}
+                      {subExpiry.sourceLabel}
                     </span>
                   ) : null}
                   {perms.admin ? (
@@ -225,11 +226,20 @@ export function VmAccountTab(props: VmAccountTabProps) {
                   <Field label='Refresh' compact>
                     {vm.has_refresh ? '已绑定' : '—'}
                   </Field>
-                  <Field label='过期' compact>
-                    {fmtExpiresAt(vm.expires_at)}
+                  <Field label={gpt ? 'Access Token 到期' : '过期'} compact>
+                    {fmtExpiresAt(credentialExpiryMs(vm))}
                   </Field>
                 </>
               )}
+              {gpt
+                ? codexAccountTimes(vm, acc, props.lifecycle).map(
+                    ({ label, value }) => (
+                      <Field key={label} label={label} compact>
+                        {value}
+                      </Field>
+                    )
+                  )
+                : null}
               {gpt ? null : (
                 <Field label='上游认证' compact>
                   <div className='flex items-center gap-1'>

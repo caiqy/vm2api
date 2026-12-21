@@ -826,9 +826,9 @@ export type Vm = {
   plan_type?: string | null
   /** ChatGPT subscription end from OAuth `id_token` (`chatgpt_subscription_active_until`). */
   chatgpt_subscription_active_until?: string | null
-  /** Effective subscription expiry across platforms (manual override or OAuth claim). */
+  /** Effective subscription expiry selected by the server, independent of access token expiry. */
   subscription_expires_at?: string | null
-  subscription_expires_source?: 'manual' | 'oauth' | null
+  subscription_expires_source?: 'manual' | 'openai' | 'oauth' | null
   /** Plan label fallback from OAuth `id_token` when `plan_type` from usage is absent. */
   chatgpt_plan_type?: string | null
   reset_credits?: {
@@ -1009,8 +1009,10 @@ export type Vm = {
   credential_aggregate?: CredentialLifecycleAggregate | null
   credential_history?: CredentialLifecycleSummary[]
   auto_stop?: AutoStopSummary | null
-  expires_at?: string
-  refreshed_at?: string
+  expires_at?: string | number | null
+  refreshed_at?: string | number | null
+  /** Codex usage snapshot time. Older servers mixed this into refreshed_at. */
+  quota_updated_at?: string | number | null
   oauth_source?: string
   oauth_registration?: 'console' | 'oauth' | null
   account_uuid?: string

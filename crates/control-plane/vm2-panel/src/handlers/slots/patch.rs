@@ -1054,25 +1054,7 @@ async fn run_patch(
         }
     }
     if let Some(exp) = parsed_expiry {
-        let account_key = [
-            path_v(&cur, &["claude", "account_uuid"]),
-            path_v(&cur, &["claude", "email"]),
-            cur.get("email"),
-        ]
-        .into_iter()
-        .find_map(|v| match v {
-            Some(Value::String(s))
-                if !trim(s).is_empty() && trim(s).encode_utf16().count() <= 254 =>
-            {
-                let t = trim(s);
-                Some(if t.contains('@') {
-                    t.to_lowercase()
-                } else {
-                    t.to_owned()
-                })
-            }
-            _ => None,
-        });
+        let account_key = super::summary::subscription_account_key(&cur);
         lc.deps
             .store
             .patch(id, move |r| {

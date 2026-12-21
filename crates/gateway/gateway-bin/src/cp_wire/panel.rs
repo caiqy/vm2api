@@ -130,6 +130,42 @@ fn vm_value(vm: &vm2_slot::jscompat_local::json::JsObject) -> Value {
     vm2_slot::json_bridge::to_serde(&JsValue::Object(vm.clone()))
 }
 
+/// The shared kernel can rotate tokens without writing vm.json. Only overlay
+/// the two clocks on this in-memory panel record, never the credential itself.
+fn overlay_codex_credential_times(dir: &Path, id: &str, vm: &mut Value) {
+    use crate::codex_supervisor::normalize_credential_expires_at_ms;
+    use vm2_sched_helpers::panel::slots::summary::codex_account_id;
+
+    if !vm2_slot::vm_file::is_valid_vm_id(id)
+        || vm.get("id").and_then(Value::as_str) != Some(id)
+        || !vm2_schedcfg::codex::is_codex_vm(vm)
+        || vm2_hostports::host::node_id(vm).is_some()
+    {
+        return;
+    }
+    let Some(cx) = vm.get_mut("codex") else {
+        return;
+    };
+    let Some(owner) = codex_account_id(cx) else {
+        return;
+    };
+    let Some(row) = crate::cp_routes::vm_codex::active_codex_credential(dir, id, owner) else {
+        return;
+    };
+    let timestamp = |key| {
+        normalize_credential_expires_at_ms(row.get(key))
+            .filter(|ms| (1..=253_402_300_799_999).contains(ms))
+    };
+    if let Some(ms) = timestamp("expires_at") {
+        cx["expires_at"] = json!(ms);
+    }
+    if let Some(iso) = timestamp("last_refresh")
+        .and_then(|ms| vm2_core::jscompat_local::time::iso_millis(ms as f64))
+    {
+        cx["refreshed_at"] = json!(iso);
+    }
+}
+
 pub fn panel_env(env: &vm2_core::EnvMap) -> PanelEnv {
     PanelEnv::from_pairs(env.iter())
 }
@@ -597,7 +633,7 @@ pub(crate) fn apply_codex_samples(
         return;
     }
     let mut snapshot = json!({"primary_used_percent":null});
-    let mut changed = false;
+    let mut sampled_at = None::<u64>;
     for (index, ((key, role, minutes), sample)) in
         [("5h", "secondary", 300), ("7d", "primary", 10080)]
             .into_iter()
@@ -633,7 +669,7 @@ pub(crate) fn apply_codex_samples(
             && wins(QuotaField::RESETS[index], &reset, at, sample.reset_pending)
         {
             reset = json!(window::iso(ms as f64));
-            changed = true;
+            sampled_at = Some(sampled_at.unwrap_or_default().max(at));
         }
         if let Some((used, at)) = sample.used
             && at as f64 + window::history_window_ms(key) > now
@@ -641,7 +677,7 @@ pub(crate) fn apply_codex_samples(
             && wins(QuotaField::WINDOWS[index], &pct, at, sample.used_pending)
         {
             pct = json!(used);
-            changed = true;
+            sampled_at = Some(sampled_at.unwrap_or_default().max(at));
             if window::parse_reset_ms(Some(&reset)) <= now {
                 reset = Value::Null;
             }
@@ -655,8 +691,12 @@ pub(crate) fn apply_codex_samples(
         snapshot[format!("{role}_used_percent")] = pct;
         snapshot[format!("{role}_reset_at")] = reset;
     }
-    if changed && vm["codex"].is_object() {
+    if let Some(at) = sampled_at
+        && vm["codex"].is_object()
+    {
         let view = vm2_schedcfg::codex::build_codex_usage_view(Some(&snapshot), now);
+        // Do not advance the persisted snapshot clock: it covers other fields too.
+        vm["codex"]["quota_updated_at"] = json!(at.max(legacy_time.unwrap_or_default()));
         let usage = &mut vm["codex"]["usage"];
         if !usage.is_object() {
             *usage = json!({});
@@ -673,14 +713,19 @@ impl vm2_panel::handlers::slots::SlotDataSource for FileSlotData {
     async fn records(&self) -> Vec<Value> {
         let now = vm2_jscompat::time::now_millis();
         let dir = self.vm_store.vms_dir();
-        let scanned =
-            tokio::task::spawn_blocking(move || vm2_slot::vm_file::scan_vm_records(&dir).0)
-                .await
-                .unwrap_or_default();
-        let values: Vec<(String, Value)> = scanned
-            .into_iter()
-            .map(|(id, vm)| (id, vm_value(&vm)))
-            .collect();
+        let values = tokio::task::spawn_blocking(move || {
+            vm2_slot::vm_file::scan_vm_records(&dir)
+                .0
+                .into_iter()
+                .map(|(id, vm)| {
+                    let mut raw = vm_value(&vm);
+                    overlay_codex_credential_times(Path::new(&dir), &id, &mut raw);
+                    (id, raw)
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap_or_default();
         // One statement for every Codex slot's runtime instead of one round trip per slot.
         let codex_ids: Vec<String> = values
             .iter()
@@ -1589,6 +1634,94 @@ mod quota_tests {
     };
 
     #[test]
+    fn codex_kernel_times_are_local_read_only_and_account_bound() {
+        use vm2_panel::{acl::PanelRole, handlers::slots::list::build_vm_list};
+        let dir = std::env::temp_dir().join(format!(
+            "vm2-panel-{}-{}",
+            std::process::id(),
+            vm2_jscompat::time::now_millis()
+        ));
+        let id = "vm-02";
+        std::fs::create_dir(&dir).unwrap();
+        let slot = dir.join(id);
+        std::fs::create_dir(&slot).unwrap();
+        let path = slot.join("codex-credentials.json");
+        let doc = json!({"accounts":[
+            {"chatgpt_account_id":"a", "access_token":"fake-secret", "expires_at":1800000000000_i64, "last_refresh":1798761600000_i64},
+            {"chatgpt_account_id":"b", "expires_at":1800000000001_i64}
+        ]});
+        std::fs::write(&path, doc.to_string()).unwrap();
+        let raw = json!({"platform":"openai", "id":id, "codex":{
+            "account_id":"a", "has_access":true, "expires_at":1700000000000_i64,
+            "refreshed_at":"2025-01-01T00:00:00Z", "usage":{"snapshot":{"updated_at":"2027-01-02T00:00:00Z"}},
+            "subscription_snapshot":{"account_id":"a","active_until":"2027-02-01T00:00:00Z"},
+            "chatgpt_subscription_active_until":"2026-12-01T00:00:00Z"
+        }});
+        for (key, value) in [
+            ("id", "other"),
+            ("node_id", "remote"),
+            ("platform", "anthropic"),
+        ] {
+            let mut vm = raw.clone();
+            vm[key] = json!(value);
+            let original = vm.clone();
+            overlay_codex_credential_times(&dir, id, &mut vm);
+            assert_eq!(vm, original);
+        }
+        for account in [json!("b"), Value::Null] {
+            let mut vm = raw.clone();
+            vm["codex"]["account_id"] = account;
+            let original = vm.clone();
+            overlay_codex_credential_times(&dir, id, &mut vm);
+            assert_eq!(vm, original);
+        }
+        let mut vm = raw.clone();
+        overlay_codex_credential_times(&dir, id, &mut vm);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), doc.to_string());
+        assert!(!vm.to_string().contains("fake-secret"));
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(&slot).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+
+        let mut inputs = ListInputs::default();
+        inputs.credential_files.insert(
+            id.into(),
+            json!({"has_access":true, "expires_at":1900000000000_i64}),
+        );
+        let now = 1_798_848_000_000.0;
+        let list = build_vm_list(
+            std::slice::from_ref(&vm),
+            &inputs,
+            PanelRole::Admin,
+            None,
+            now,
+        );
+        let detail = build_vm_detail(
+            id,
+            Some(&vm),
+            &[],
+            &inputs,
+            &DetailFacts::default(),
+            "admin",
+            None,
+            false,
+            now,
+        )
+        .unwrap();
+        for view in [&list["data"]["items"][0], &detail["data"]["vm"]] {
+            assert_eq!(view["expires_at"], 1800000000000_i64);
+            assert_eq!(view["refreshed_at"], "2027-01-01T00:00:00.000Z");
+            assert_eq!(view["quota_updated_at"], "2027-01-02T00:00:00Z");
+            assert_eq!(view["subscription_expires_source"], "openai");
+            assert_eq!(view["subscription_expires_at"], "2027-02-01T00:00:00.000Z");
+            assert_eq!(
+                view["chatgpt_subscription_active_until"],
+                "2026-12-01T00:00:00Z"
+            );
+        }
+    }
+
+    #[test]
     fn codex_list_detail_and_billing_use_the_same_runtime_windows() {
         let now = 1_800_000_000_000.0;
         let mut raw = json!({"id":"vm-02", "platform":"openai", "codex":{
@@ -1608,6 +1741,8 @@ mod quota_tests {
             now,
         );
         let listed = summarize_vm(&raw, now);
+        assert_eq!(listed["quota_updated_at"], now as u64);
+        assert!(listed["refreshed_at"].is_null());
         let accounts = [
             json!({"account_id":"vm-02", "vm_id":"vm-02", "unified":{"headers":{"5h":{"utilization":0.75, "reset":"2027-01-18T00:00:00Z"}}}}),
         ];

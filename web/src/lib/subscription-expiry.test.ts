@@ -82,7 +82,45 @@ describe('resolveSubscriptionExpiry', () => {
     expect(near?.badgeText).toBe('12-03 · 3d')
   })
 
-  it('marks stale OAuth id_token cycle as 待刷新 when live OpenAI plan_type is still paid', () => {
+  it('uses the server-selected OpenAI period instead of a stale OAuth claim', () => {
+    const period = new Date(2026, 11, 15, 10, 0, 0)
+    const vm: Vm = {
+      id: 'gpt-01',
+      platform: 'openai',
+      subscription_expires_at: period.toISOString(),
+      subscription_expires_source: 'openai',
+      chatgpt_subscription_active_until: '2026-11-15',
+    }
+    expect(resolveSubscriptionExpiry(vm, NOW)).toMatchObject({
+      source: 'openai',
+      sourceLabel: 'OpenAI 订阅接口',
+      dateText: '2026-12-15',
+      staleOauthCycle: false,
+    })
+    expect(subscriptionSortKey(vm, NOW)).toBe(period.getTime())
+    expect(subscriptionDateInputValue(vm)).toBe('2026-12-15')
+    expect(resolveSubscriptionExpiry(vm, period.getTime())?.badgeText).toBe(
+      '12-15 · 已到期'
+    )
+  })
+
+  it('does not derive a subscription from the token or quota timestamps', () => {
+    expect(
+      resolveSubscriptionExpiry(
+        {
+          id: 'gpt-01',
+          platform: 'openai',
+          expires_at: NOW + 86400000,
+          refreshed_at: NOW - 3600000,
+          quota_updated_at: NOW,
+          plan_type: 'pro',
+        },
+        NOW
+      )
+    ).toBeNull()
+  })
+
+  it('treats expired OAuth claims as unverified regardless of plan or credential health', () => {
     const staleIso = new Date(2026, 10, 26, 12, 0, 0, 0).toISOString()
     const vm: Vm = {
       id: 'gpt-01',
@@ -95,45 +133,30 @@ describe('resolveSubscriptionExpiry', () => {
     expect(stale).not.toBeNull()
     expect(stale?.staleOauthCycle).toBe(true)
     expect(stale?.tone).toBe('caution')
-    expect(stale?.badgeText).toBe('11-26 · 待刷新')
+    expect(stale?.badgeText).toBe('11-26 · 待核实')
+    expect(stale?.detailText).toContain('旧周期')
+    expect(stale?.title).not.toMatch(/套餐仍有效|实时|自动续费/)
+    expect(stale?.daysLeft).toBeNull()
+    expect(stale?.ms).toBe(Date.parse(staleIso))
 
-    // Additional paid OpenAI plans (go/prolite/business/enterprise/edu variants) remain live.
-    for (const planType of [
-      'go',
-      'prolite',
-      'self_serve_business_prolite',
-      'enterprise_cbp_usage_based',
-      'edu_plus',
+    for (const changes of [
+      { plan_type: 'free' },
+      { plan_type: 'pro' },
+      { plan_type: null },
+      { has_token: false },
+      { refresh_error: 'oauth_revoked' },
+      {
+        subscription_expires_at: staleIso,
+        subscription_expires_source: 'oauth' as const,
+      },
     ]) {
-      const res = resolveSubscriptionExpiry({ ...vm, plan_type: planType }, NOW)
+      const res = resolveSubscriptionExpiry({ ...vm, ...changes }, NOW)
       expect(res?.staleOauthCycle).toBe(true)
       expect(res?.tone).toBe('caution')
-      expect(res?.badgeText).toBe('11-26 · 待刷新')
+      expect(res?.badgeText).toBe('11-26 · 待核实')
     }
 
-    // Downgraded to free tiers, missing token, dead cred, or manual expiry remains hard expired.
-    for (const planType of ['free', 'free_workspace', 'guest']) {
-      expect(
-        resolveSubscriptionExpiry({ ...vm, plan_type: planType }, NOW)
-          ?.badgeText
-      ).toBe('11-26 · 已到期')
-    }
-    expect(
-      resolveSubscriptionExpiry({ ...vm, has_token: false }, NOW)?.badgeText
-    ).toBe('11-26 · 已到期')
-    expect(
-      resolveSubscriptionExpiry(
-        {
-          ...vm,
-          availability: { key: 'bad', text: '无效凭证', usable: false },
-        },
-        NOW
-      )?.tone
-    ).toBe('bad')
-    expect(
-      resolveSubscriptionExpiry({ ...vm, refresh_error: 'oauth_revoked' }, NOW)
-        ?.tone
-    ).toBe('bad')
+    // An explicit manual expiry still takes precedence.
     expect(
       resolveSubscriptionExpiry(
         {

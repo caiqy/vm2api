@@ -468,21 +468,6 @@ fn normalize_subscription_type(v: Option<&Value>) -> Value {
     }
 }
 
-fn normalize_subscription_account_key(v: Option<&Value>) -> Option<String> {
-    let Some(Value::String(s)) = v else {
-        return None;
-    };
-    let t = trim(s);
-    if t.is_empty() || t.encode_utf16().count() > 254 {
-        return None;
-    }
-    Some(if t.contains('@') {
-        t.to_lowercase()
-    } else {
-        t.to_owned()
-    })
-}
-
 fn credential_mode(raw: Option<&Value>) -> &'static str {
     let s = trim(&string_or_empty(raw)).to_lowercase().replace('_', "-");
     match s.as_str() {
@@ -613,7 +598,8 @@ pub(crate) fn effective_slot_weight(policy: Option<&Value>) -> Value {
 }
 
 pub use vm2_sched_helpers::panel::slots::summary::{
-    codex_window_override, effective_openai_policy, is_codex_vm_val, normalize_openai_quota_policy,
+    codex_window_override, effective_openai_policy, effective_subscription_expiry, is_codex_vm_val,
+    normalize_openai_quota_policy, subscription_account_key,
 };
 
 fn codex_quota_util(quota: Option<&Value>, key: &str, pct_key: &str) -> Value {
@@ -654,38 +640,7 @@ pub fn summarize_vm_with_routing(vm: &Value, now: f64, routing: Option<&Value>) 
     } else {
         Value::Null
     };
-    let manual_at = match vm.get("subscription_expires_at") {
-        Some(Value::String(s)) if !trim(s).is_empty() => Some(trim(s).to_owned()),
-        _ => None,
-    };
-    let saved = normalize_subscription_account_key(vm.get("subscription_expires_account"));
-    let oauth_sub_until = if is_codex {
-        or_null(&[
-            at(cx, "chatgpt_subscription_active_until"),
-            vm.get("chatgpt_subscription_active_until"),
-        ])
-    } else {
-        Value::Null
-    };
-    let live_key = if is_codex {
-        [
-            at(cx, "chatgpt_account_id"),
-            at(cx, "account_id"),
-            at(cx, "email"),
-            vm.get("email"),
-        ]
-        .iter()
-        .find_map(|v| normalize_subscription_account_key(*v))
-    } else {
-        [at(c, "account_uuid"), at(c, "email"), vm.get("email")]
-            .iter()
-            .find_map(|v| normalize_subscription_account_key(*v))
-    };
-    let (sub_at, sub_src) = match manual_at {
-        Some(m) if saved.is_none() || live_key == saved => (json!(m), json!("manual")),
-        _ if !oauth_sub_until.is_null() => (oauth_sub_until.clone(), json!("oauth")),
-        _ => (Value::Null, Value::Null),
-    };
+    let (sub_at, sub_src, oauth_sub_until) = effective_subscription_expiry(vm, is_codex);
     let has_token = if is_codex {
         has_access_presence(cx) || truthy(at(cx, "has_token")) || truthy(vm.get("has_token"))
     } else {
@@ -903,15 +858,20 @@ pub fn summarize_vm_with_routing(vm: &Value, now: f64, routing: Option<&Value>) 
         .set(
             "refreshed_at",
             if is_codex {
-                or_null(&[
-                    path(cx, &["usage", "snapshot", "updated_at"]),
-                    path(cx, &["usage", "updated_at"]),
-                    at(cx, "refreshed_at"),
-                    vm.get("refreshed_at"),
-                ])
+                or_null(&[at(cx, "refreshed_at"), vm.get("refreshed_at")])
             } else {
                 or_null(&[at(c, "refreshed_at")])
             },
+        )
+        .opt(
+            "quota_updated_at",
+            is_codex.then(|| {
+                or_null(&[
+                    at(cx, "quota_updated_at"),
+                    codex_usage.pointer("/snapshot/updated_at"),
+                    codex_usage.get("updated_at"),
+                ])
+            }),
         )
         .set(
             "oauth_source",

@@ -900,6 +900,7 @@ pub fn merge_codex_runtime_into_vm(vm: &Value, rt: Option<&Value>, now: f64) -> 
             for key in [
                 "codex_extra",
                 "codex_usage",
+                "quota_updated_at",
                 "codex_credits",
                 "reset_credits",
                 "utilization_5h",
@@ -1118,7 +1119,7 @@ pub fn merge_codex_runtime_into_vm(vm: &Value, rt: Option<&Value>, now: f64) -> 
         if let Some(at) =
             path(Some(&usage), &["snapshot", "updated_at"]).filter(|x| truthy(Some(x)))
         {
-            js_set(&mut next, "refreshed_at", at.clone());
+            js_set(&mut next, "quota_updated_at", at.clone());
         }
     }
 

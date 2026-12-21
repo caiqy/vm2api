@@ -1,15 +1,22 @@
 import type { Vm } from '@/types/panel-vm'
-import { expiresAtToMs } from '@/lib/fable-status'
+import { expiresAtToMs } from '@/lib/format'
 import { isCodexVm } from '@/lib/vm-kind'
-import { openaiPlanLabel, vmCredDead } from '@/lib/vm-status'
 
-export type SubscriptionExpirySource = 'manual' | 'oauth'
+export type SubscriptionExpirySource = NonNullable<
+  Vm['subscription_expires_source']
+>
+const SOURCE_LABELS = {
+  manual: '手工登记',
+  openai: 'OpenAI 订阅接口',
+  oauth: 'OAuth id_token',
+} as const
 export type SubscriptionExpiryTone = 'muted' | 'caution' | 'warn' | 'bad'
 
 export type SubscriptionExpiryReadout = {
   ms: number
   raw: string
   source: SubscriptionExpirySource
+  sourceLabel: string
   dateText: string
   shortDate: string
   badgeText: string
@@ -24,7 +31,6 @@ const DAY_MS = 86_400_000
 const WARN_DAYS = 7
 const NEAR_DAYS = 3
 const CALENDAR_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/
-const FREE_OPENAI_PLANS = new Set(['free', 'free_workspace', 'guest'])
 
 function pad2(n: number): string {
   return String(n).padStart(2, '0')
@@ -90,13 +96,9 @@ function rawSubscriptionExpiryOf(
 ): { raw: string; source: SubscriptionExpirySource } | null {
   const unified = String(vm.subscription_expires_at || '').trim()
   if (unified) {
-    const source: SubscriptionExpirySource =
-      vm.subscription_expires_source === 'manual'
-        ? 'manual'
-        : vm.subscription_expires_source === 'oauth' ||
-            (isCodexVm(vm) && !vm.gemini)
-          ? 'oauth'
-          : 'manual'
+    const source =
+      vm.subscription_expires_source ??
+      (isCodexVm(vm) && !vm.gemini ? 'oauth' : 'manual')
     return { raw: unified, source }
   }
   if (isCodexVm(vm) && !vm.gemini) {
@@ -104,22 +106,6 @@ function rawSubscriptionExpiryOf(
     if (legacy) return { raw: legacy, source: 'oauth' }
   }
   return null
-}
-
-function hasLivePaidOpenaiPlan(vm: Vm): boolean {
-  if (
-    !isCodexVm(vm) ||
-    vm.gemini ||
-    vm.has_token === false ||
-    Boolean(vm.refresh_error) ||
-    vmCredDead(vm)
-  ) {
-    return false
-  }
-  const plan = String(vm.plan_type || '')
-    .trim()
-    .toLowerCase()
-  return Boolean(plan) && !FREE_OPENAI_PLANS.has(plan)
 }
 
 /**
@@ -139,32 +125,24 @@ export function resolveSubscriptionExpiry(
   const nowYear = new Date(now).getFullYear()
   const shortDate =
     year === nowYear ? monthDay : `${String(year).slice(-2)}-${monthDay}`
-  const sourceLabel =
-    entry.source === 'manual' ? '手工登记' : '源自 OAuth id_token'
+  const sourceLabel = SOURCE_LABELS[entry.source]
+  const common = { ...entry, ms, dateText, shortDate, sourceLabel }
 
   if (ms <= now) {
-    if (entry.source === 'oauth' && hasLivePaidOpenaiPlan(vm)) {
-      const livePlan = openaiPlanLabel(vm.plan_type)
+    // Neither the cached plan type nor the health of a token proves renewal.
+    if (entry.source === 'oauth' && isCodexVm(vm) && !vm.gemini) {
       return {
-        ms,
-        raw: entry.raw,
-        source: entry.source,
-        dateText,
-        shortDate,
-        badgeText: `${shortDate} · 待刷新`,
-        detailText: `${dateText}（凭证周期已过，实时套餐仍有效）`,
-        title: `${sourceLabel}（${dateText}）。实时 /wham/usage 仍为 ${livePlan} 付费套餐，可能已自动续费；重新登录或手工设置可更新到期日`,
+        ...common,
+        badgeText: `${shortDate} · 待核实`,
+        detailText: `${dateText}（旧周期，续期情况待核实）`,
+        title: `${sourceLabel} 记录的是旧订阅周期（${dateText}），无法确认是否续期。请核对 OpenAI 订阅信息。`,
         tone: 'caution',
-        daysLeft: 0,
+        daysLeft: null,
         staleOauthCycle: true,
       }
     }
     return {
-      ms,
-      raw: entry.raw,
-      source: entry.source,
-      dateText,
-      shortDate,
+      ...common,
       badgeText: `${shortDate} · 已到期`,
       detailText: `${dateText} · 已到期`,
       title:
@@ -182,11 +160,7 @@ export function resolveSubscriptionExpiry(
     daysLeft <= NEAR_DAYS ? 'bad' : daysLeft <= WARN_DAYS ? 'warn' : 'muted'
 
   return {
-    ms,
-    raw: entry.raw,
-    source: entry.source,
-    dateText,
-    shortDate,
+    ...common,
     badgeText: `${shortDate} · ${daysLeft}d`,
     detailText: `${dateText}（剩 ${daysLeft} 天）`,
     title:

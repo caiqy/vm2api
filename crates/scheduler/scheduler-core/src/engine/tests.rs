@@ -1320,7 +1320,7 @@ fn codex_credits_refresh_candidates_filter_and_prioritize_expired_and_expiring_s
                 }],
             },
             t0,
-            None,
+            &scheduler_proto::CodexGrant::default().for_slot(id),
         );
     };
 

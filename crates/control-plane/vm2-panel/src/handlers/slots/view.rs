@@ -1580,7 +1580,13 @@ pub fn enrich_vm_with(
         q.get("utilization_7d").cloned().unwrap_or(Value::Null)
     };
     let (proxy, proxy_configured, can_import) = merge_vm_proxy(&v, i, role);
-    let expires_at = normalize_panel_expires_at(v.get("expires_at"), at(worker_cred, "expires_at"));
+    // The worker probe also consults cli-home's Claude credentials. A longer
+    // expiry from that cache must not replace the current Codex token's clock.
+    let expires_at = if is_codex && expires_at_to_ms_panel(v.get("expires_at")) > 0.0 {
+        normalize_panel_expires_at(v.get("expires_at"), None)
+    } else {
+        normalize_panel_expires_at(v.get("expires_at"), at(worker_cred, "expires_at"))
+    };
     let has_token = if is_codex {
         truthy(v.get("has_token")) || truthy(v.get("has_refresh"))
     } else {
@@ -2544,6 +2550,9 @@ pub fn enrich_vm_with(
         "probe_source",
     ] {
         o.set(k, q.get(k).cloned().unwrap_or(Value::Null));
+    }
+    if is_codex {
+        o.set("quota_updated_at", or_null(&[v.get("quota_updated_at")]));
     }
     o.set("refreshed_at", or_null(&[v.get("refreshed_at")]))
         .set("refresh_status", or_null(&[at(live_cred, "credential_state"), at(rt, "refresh_status")]))

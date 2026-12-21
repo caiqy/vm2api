@@ -4,8 +4,9 @@ import type {
   VmProxySnap,
 } from '@/types/panel-vm'
 import { credTypeLabel, credTypeOf } from '@/lib/cred-type'
+import { expiresAtToMs, fmtExpiresAt } from '@/lib/format'
 import { isCodexVm } from '@/lib/vm-kind'
-import { restrictReasonLabel } from '@/lib/vm-status'
+import { credentialRefreshMs, restrictReasonLabel } from '@/lib/vm-status'
 import {
   latestProbe,
   probeOutcome,
@@ -101,13 +102,33 @@ export function quotaEvidence(vm: Vm, acc: Record<string, unknown>) {
       )
     }
   }
-  const sampledAt = Math.max(passiveAt, officialAt)
+  const sampledAt =
+    isCodexVm(vm) && 'quota_updated_at' in vm
+      ? expiresAtToMs(vm.quota_updated_at)
+      : Math.max(passiveAt, officialAt)
   return {
     probe: latestProbe(...probes),
     passiveAt,
     sampledAt,
-    passive: passiveAt > officialAt,
+    passive: sampledAt === passiveAt && passiveAt > officialAt,
   }
+}
+
+export function codexAccountTimes(
+  vm: Vm,
+  acc: Record<string, unknown> = {},
+  lifecycle = vm.credential_lifecycle
+) {
+  return [
+    {
+      label: '凭证刷新',
+      value: fmtExpiresAt(credentialRefreshMs(vm, lifecycle)),
+    },
+    {
+      label: '额度采样',
+      value: fmtExpiresAt(quotaEvidence(vm, acc).sampledAt),
+    },
+  ]
 }
 
 /**
@@ -216,11 +237,7 @@ export function buildVmRecentEvents(params: {
     })
   }
 
-  const slotRefreshAt = parseTs(vm.refreshed_at)
-  const refreshAt = Math.max(
-    slotRefreshAt ?? 0,
-    parseTs(lifecycle?.last_refreshed_at) ?? 0
-  )
+  const refreshAt = credentialRefreshMs(vm, lifecycle)
   if (refreshAt) {
     events.push({
       id: `refresh-${refreshAt}`,

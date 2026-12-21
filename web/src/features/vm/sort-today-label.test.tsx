@@ -3321,6 +3321,35 @@ describe('unified VM detail skeleton and quick look', () => {
     expect(events[0]?.detail).toContain('首字耗时 180 ms')
   })
 
+  it('keeps Codex quota and credential timestamps independent across panel versions', () => {
+    const refresh = '2026-12-19T08:00:00Z'
+    const sample = '2026-12-19T09:00:00Z'
+    const vm = {
+      id: 'codex',
+      platform: 'openai',
+      refreshed_at: Date.parse(refresh),
+    }
+    // Legacy refreshed_at could be the usage snapshot, not a credential refresh.
+    expect(buildVmRecentEvents({ vm })).toEqual([])
+    for (const quota_updated_at of [sample, Date.parse(sample)]) {
+      const slot = {
+        ...vm,
+        quota_updated_at,
+        last_probe: { ok: true, at: '2026-12-19T12:00:00Z' },
+      }
+      expect(buildVmRecentEvents({ vm: slot })).toMatchObject([
+        { kind: 'quota', timeMs: Date.parse(sample) },
+        { kind: 'credential', timeMs: Date.parse(refresh) },
+      ])
+      expect(
+        buildVmRecentEvents({ vm: { ...slot, refreshed_at: null } })
+      ).toMatchObject([{ kind: 'quota', timeMs: Date.parse(sample) }])
+    }
+    expect(
+      buildVmRecentEvents({ vm: { ...vm, quota_updated_at: null } })
+    ).toMatchObject([{ kind: 'credential', timeMs: Date.parse(refresh) }])
+  })
+
   it('compares sample times across quota sources without treating cache reads or credit lookups as samples', () => {
     const older = '2026-12-19T08:00:00Z'
     const newer = '2026-12-19T09:00:00Z'
