@@ -33,7 +33,7 @@ SERVICE_NAME="vm2api"
 DEFAULT_PORT="${PORT:-8787}"
 TARGET_VERSION=""
 CRAG_TARGET_VERSION=""
-DEFAULT_CLAUDE_CODE_VERSION="2.1.348"
+DEFAULT_CLAUDE_CODE_VERSION="2.1.354"
 ASSUME_YES=0
 NO_START=0
 SYNC_WRAP=1
@@ -1365,7 +1365,7 @@ PY
   fi
   bundle="$(mktemp -d "${root}/bundles/bundle-${tag}.XXXXXX")" || return 1
   local -a files=(scripts/gemini-maintenance.py scripts/gemini_host_apparmor.py scripts/gemini_agy_patch.py deploy/gemini-maintenance.service.example
-    scripts/gemini-host.py scripts/gemini_host_account.py scripts/gemini_host_inference.py
+    config/capacity-defaults.json scripts/gemini-host.py scripts/gemini_host_account.py scripts/gemini_host_inference.py
     scripts/gemini_host_native.py scripts/gemini-host-egress.sh "${GEMINI_DEFAULT_FETCH_FILES[@]}"
     legacy/scripts/install-gemini-payload.mjs legacy/node/src/lib/gemini/payload.mjs deploy/payload.json deploy/gemini-host.service.example)
   for file in "${files[@]}"; do
@@ -1672,7 +1672,7 @@ prepare_gemini_host() (
     use_apparmor=1
   fi
 
-  local -a files=(deploy/gemini-host.service.example scripts/gemini-host.py scripts/gemini_host_apparmor.py scripts/gemini_agy_patch.py
+  local -a files=(deploy/gemini-host.service.example config/capacity-defaults.json scripts/gemini-host.py scripts/gemini_host_apparmor.py scripts/gemini_agy_patch.py
     scripts/fetch-default-gemini.py scripts/gemini_host_account.py scripts/gemini_host_inference.py scripts/gemini_host_native.py
     scripts/gemini-host-egress.sh legacy/scripts/install-gemini-payload.mjs legacy/node/src/lib/gemini/payload.mjs)
   for file in "${files[@]}"; do
@@ -2919,7 +2919,7 @@ except Exception:
 
 # Keep Tier-2 share/crag/kernels/v2/protocol-spec.json aligned with the release's
 # config/claude-code-spec.json (monotonic: upgrades stale <= release specs such as
-# 2.1.337 -> 2.1.348, while preserving any strictly newer cloud-pushed spec).
+# 2.1.348 -> 2.1.354, while preserving any strictly newer cloud-pushed spec).
 sync_crag_protocol_spec() {
   local src="" tmp_src="" dest="${INSTALL_DIR}/share/crag/kernels/v2/protocol-spec.json"
   local src_ver="" dst_ver="" tmp_dest=""

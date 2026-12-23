@@ -155,10 +155,8 @@ pub(super) fn build_cc_tools_array(
                 obj.insert("eager_input_streaming".to_owned(), Value::Bool(true));
             }
         }
-        if let Some(strict) = tool.strict {
-            if !rejected_tool_fields.contains("strict") {
-                obj.insert("strict".to_owned(), Value::Bool(strict));
-            }
+        if tool.strict == Some(true) && !rejected_tool_fields.contains("strict") {
+            obj.insert("strict".to_owned(), Value::Bool(true));
         }
         if let Some(Value::Object(raw_spec)) = &tool.raw_server_spec {
             for field in ["allowed_callers", "input_examples"] {
@@ -646,7 +644,9 @@ pub(super) fn build_cc_thinking_value(
             budget_tokens,
             display,
         } => {
-            if supports_adaptive_thinking(model_lower) && budget_tokens.is_none() {
+            if supports_adaptive_thinking(model_lower)
+                && (budget_tokens.is_none() || gateway_proto::is_claude_56_model_id(model_lower))
+            {
                 let disp = display.as_deref().unwrap_or("updates");
                 return Some(json!({
                     "type": "adaptive",

@@ -47,6 +47,7 @@ x-api-key: sk-vm-…
 | `POST` | `/v1/images/generations` 或 `/images/generations` | OpenAI Images JSON | Codex Images JSON |
 | `POST` | `/v1/images/edits` 或 `/images/edits` | OpenAI Images JSON / multipart | Codex Images JSON |
 | `POST` | `/v1/audio/transcriptions` 或 `/audio/transcriptions` | OpenAI 转录 multipart | OpenAI 转录 `json` / `text` / `verbose_json` / `srt` / `vtt`（仅 Rust 网关，见下） |
+| `POST` | `/v1/openai/backend-api/files`、`…/files/:file_id/uploaded`、`…/ps/mcp` | JSON / JSON-RPC | Codex 视频直传与理解（仅 Rust 网关，见下） |
 | `POST` | `/v1/files` 或 `/files` | `multipart/form-data` · JSON · 原始二进制 | Codex 三段式上传结果（`file_id`/`id`、`uri`、`download_url` 等，仅 Rust 网关，见下） |
 | `POST` | `/v1/realtime/calls` 或 `/realtime/calls` | SDP offer（JSON / `application/sdp` / multipart） | SDP answer + `Location` / `x-kin-realtime-call-id`（仅 Rust 网关，见下） |
 | `GET` + Upgrade | `/v1/realtime?call_id=…` · `/v1/realtime/calls/:call_id` | Realtime Sideband WebSocket | 双向透传 Text / Binary / Ping / Pong / Close（普通 GET 返回 426，仅 Rust 网关） |
@@ -73,18 +74,70 @@ OpenAI 模型页的 Fast 开关只对已同步、已启用且目录明确声明 
 
 ### Codex 文件上传 `/v1/files`
 
-仅 Rust 网关提供（需启用 Codex 数据面平台，且 `kin-codex-kernel` 在 `/internal/v1/describe` 声明 `files_upload` 能力；缺失能力返回 `501 codex_kernel_capability_unsupported`，内核不可达返回 `503 codex_kernel_unavailable`）。
+仅 Rust 网关提供（需启用 Codex 数据面平台，且 `kin-codex-kernel` 以共享模式运行并在 `/internal/v1/describe` 声明 `files_upload` 能力；独占内核和远端槽位无法证明文件属于哪个登录，不接受上传。没有可用槽位时返回 `501 codex_kernel_capability_unsupported`，内核不可达返回 `503 codex_kernel_unavailable`）。
 
 - **鉴权与载荷**：先校验 API Key、分组权限（`openai`/`all`）、额度/RPM 与并发，再读取请求体。支持 `multipart/form-data`（`file` 必填，可选 `purpose`/`use_case`）、`application/json`（`file_name` + `content_base64`；自动剥离入站伪造的 `account`/`env_generation`/`binding_generation`）及原始二进制（需携带 `x-kin-file-name`，可选 `x-kin-use-case`）。
-- **租户隔离与同账号钉选**：上传成功后在进程内有界 TTL 表记录 `file_id -> (api_key_id, node_key/account_ref)`。后续 `/v1/responses`、`/v1/chat/completions` 或 Responses WebSocket 携带 `input_audio`/`input_image`/`input_file`/`file` 的 `file_id`（含 `sediment://` 前缀）命中登记表时：
+- **租户隔离与同账号钉选**：上传成功后登记 `file_id -> (api_key_id, node_key/account_ref)`。后续 `/v1/responses`、`/v1/chat/completions` 或 Responses WebSocket 携带 `input_audio`/`input_image`/`input_file`/`file` 的 `file_id`（含 `sediment://` 前缀）命中登记表时：
   - 若发起方 `api_key_id` 与上传方不一致，调度前直接返回 `403 file_access_denied`（零上游请求）；
-  - 若为同一 Key，调度自动将候选范围收窄回原上传 Codex 账号（不绕过池、租户或模型策略），保证 OpenAI `file_id` 回到上传时的同一账号；同一请求混用分属不同账号的已登记 `file_id` 返回 `400 conflicting_file_accounts`。
+  - 若为同一 Key，调度自动将候选范围收窄回原上传 Codex 账号（不绕过池、租户或模型策略），保证 OpenAI `file_id` 回到上传时的同一账号；同一请求混用分属不同账号的已登记 `file_id` 返回 `400 conflicting_file_accounts`；
+  - 登记同时记录上游账号与内核的 `binding_generation`。槽位换绑其他登录（包括同一工作区的另一个用户）后，再引用旧文件返回 `404 file_unavailable`，不会发给新账号；同一账号刷新登录不受影响；
+  - 未登记的 `file_id`（在别处上传、登记已过期，或未配置 Redis 时网关重启过）不会发给 Codex 账号，返回 `404 file_unavailable`，需要重新上传。多个 Key 可能共用同一上游账号，放行就可能读到别人的文件。请求最终由 API 直连通道处理时不受此限制，`file_id` 原样转发；
+  - 以上检查针对实际发往 Codex 的内容，`/v1/messages`、`/v1/images/edits` 等入口引用的文件同样适用。
+
+- **归属登记的存放与生命周期**：配置了状态 Redis（`REDIS_STATE_URL`，未单独配置时用 `REDIS_URL`）时，登记写入 Redis，网关重启和多实例共享；未配置 Redis 时退回进程内有界表。有效期 24 小时，上传者每次命中都重新计时，到期自动删除，不写 PostgreSQL。Redis 已配置但不可用时返回 `503 file_registry_unavailable`，不猜测归属。登记过期后不再固定账号，需要重新上传。
+
+### Codex 视频直传与理解 `/v1/openai/backend-api/*`
+
+仅 Rust 网关提供（需启用 Codex 数据面平台，且 `kin-codex-kernel` 以共享模式运行并声明 `video_files_v1` / `video_mcp_v1`，即 0.5.23 及以上；缺失返回 `501 codex_kernel_capability_unsupported`）。视频由客户端直接传到上游签名地址，不经过网关，网关也不保存视频或签名地址。
+
+#### 在 Codex 启用本地视频 MCP
+
+macOS / Linux 安装 [uv](https://docs.astral.sh/uv/getting-started/installation/)，沿用欢迎页 Codex 配置的 `model`、`[model_providers.vm2api]`、`base_url`（HTTPS 或本机回环 `/v1`）和 `env_key = "VM2API_KEY"`。从已有 `VM2API_KEY` 环境变量的终端启动 Codex。用客户端 Key，勿填管理密钥。
+
+1. 下载[单文件脚本](../scripts/codex-video-mcp.py)并记下绝对路径。已签出仓库时直接使用仓库里的脚本。发布后可运行 `curl -fLsS https://raw.githubusercontent.com/dofastted/vm2api/main/scripts/codex-video-mcp.py -o ~/.codex/codex-video-mcp.py`。
+2. 在 `$CODEX_HOME/config.toml`（默认 `~/.codex/config.toml`）追加下列配置，替换两个绝对路径。重启 Codex，首次启动由 uv 安装依赖。桌面应用找不到 `uv` 时，将 `command` 改成 `command -v uv` 输出的绝对路径。
+
+```toml
+[mcp_servers.vm2api_video]
+command = "uv"
+args = ["run", "--no-project", "--script", "/绝对路径/codex-video-mcp.py", "/绝对路径/视频目录"]
+env_vars = ["VM2API_KEY", "CODEX_HOME"]
+omit_tools_from = ["deferred", "code_mode"]
+startup_timeout_sec = 120
+tool_timeout_sec = 320
+```
+
+3. 拖入 MP4 / WebM 或粘贴它的绝对路径，输入「分析第 4 到 6 秒的画面和声音」，核对授权提示中的路径。追问「第 8 秒呢」会沿用 `source_ref`。移除时执行 `codex mcp remove vm2api_video`，重启 Codex 并删除自行下载的脚本。
+
+已安装的用户在原 `[mcp_servers.vm2api_video]` 下补上 `omit_tools_from` 这一行并重启即可，避免重复注册。它仅对这个服务关闭延迟发现和 Code Mode 入口，让 Codex 在普通首轮、续聊、工具回传和视频追问的每次对话请求中直接携带 `get_metadata` 和 `video_view` 的说明及参数。普通聊天只声明工具，上传仍需选定文件并获得授权。
+
+此设置适用于能在本机运行该 stdio 服务且支持直接声明的 Codex。CLI 0.179.0 和内置同版 CLI 的桌面端将两个函数放在 Responses 的 `input` 中，位于 `additional_tools` 下的 `mcp__vm2api_video` 命名空间。宿主会规范化 JSON Schema，MCP 仍校验完整约束。旧版、仅支持 Code Mode、禁用本地工具的宿主及桌面端独立后台请求可能省略这些声明。
+
+目录授权要求宿主支持 MCP 表单确认，每个新文件单独确认。也可把末项换成一个已选定视频的绝对路径，预授权该文件。请使用真实路径，避开符号链接、硬链接。仅接受可解码、有视频轨且不超过 512 MiB 的普通文件。宿主只显示文件名时，请粘贴绝对路径。非交互 `codex exec` 可能拒绝工具审批，请在交互式 Codex 中确认。
+
+`get_metadata(path)` 返回官方元数据与原始 `source_ref`。已有当前 Key 可访问的 `sediment://file_…` 附件可直接调用 `video_view`，只查元数据时传 `modalities=[]`。保留首个文本块中的 `next_cursor` 和窗口参数逐页读取，音频可能在后续页才出现。模型和客户端都需支持 MCP 图片、音频块。桌面版 Astra 实测可接收 PNG 与 WAV。
+
+原片由本机直传 OpenAI 签名存储。网关经手创建与确认信息、官方工具结果以及模型请求中的抽帧和音频。MCP 仅在进程内缓存最近 16 份元数据，最长 24 小时。宿主可保存对话、路径及工具结果。撤销 Key 或移除 MCP 后，上游副本仍按官方策略留存，当前接口未提供删除操作。
+
+#### 网关请求
+
+| 步骤 | 请求 | 说明 |
+|------|------|------|
+| 1 | `POST /v1/openai/backend-api/files` | 正文 `{"file_name","file_size","use_case":"codex"}`，可选 `codex_model`、`codex_thread_id`；返回 `file_id`、`upload_url` 和可选 `upload_headers` |
+| 2 | `PUT <upload_url>` | 客户端用独立连接直传。缺省上传头为视频 MIME、`x-ms-blob-type: BlockBlob`、`x-ms-version: 2020-04-08`，禁转发网关凭证和跟随重定向 |
+| 3 | `POST /v1/openai/backend-api/files/:file_id/uploaded` | 返回 `status`（`retry` 时稍后再确认）和 `download_url` |
+| 4 | `POST /v1/openai/backend-api/ps/mcp` | JSON-RPC：`initialize`、`tools/list`、`tools/call`，另在本地应答 `ping` 与 `notifications/initialized` |
+
+- **工具**：仅开放 `video_understanding.get_metadata`（`path.file_id` + `path.download_url`）与 `video_understanding.video_view`（`source_ref: "sediment://<file_id>"`）。请求正文上限 128 KiB，工具结果上限取决于内核：0.5.25 起为 64 MiB，0.5.23 / 0.5.24 为 8 MiB；超限返回 502，不返回截断内容。
+- **归属**：创建时登记 API Key、槽位、上游账号和内核的 `binding_generation`，确认成功后再记下 `download_url` 的 SHA-256。确认和调用只允许原 Key，并固定回原账号；文件不存在、已过期、属于其他 Key、槽位已换绑其他账号、尚未确认或 `download_url` 不符时，一律返回 `404 video_file_unavailable`，不发往上游。存放与有效期同上。
+- **账号权限**：不少账号没有视频权限。创建阶段会换账号重试；除上游 401 按账号登录失效处理外，视频失败对账号健康没有影响：不冷却账号，也不清除已有的失败记录。上游拒绝返回 `video_request_failed`，保留状态码（上游 401 转为 502，避免误认为是调用方的 Key 失效），不透出上游正文。
+- 暂不写用量日志，也不计费。
 
 ### Codex Realtime 语音 `/v1/realtime/*`
 
 仅 Rust 网关提供（需启用 Codex 数据面平台，且 `kin-codex-kernel` 声明 `realtime_calls` 能力；缺失返回 `501 codex_kernel_capability_unsupported`）。
 
-- **建链 `POST /v1/realtime/calls`（别名 `/realtime/calls`）**：先鉴权/配额/并发再读体，透传 `application/json`、`application/sdp` 或 `multipart/form-data` 及查询参数（如 `?intent=quicksilver&architecture=avas`）至内核；成功后从 `x-kin-realtime-call-id` / `Location` 解析 `call_id`，以 1 小时有界 TTL 登记 `call_id -> (api_key_id, node_id/account_ref, env_generation, binding_generation)`。
+- **建链 `POST /v1/realtime/calls`（别名 `/realtime/calls`）**：先鉴权/配额/并发再读体，透传 `application/json`、`application/sdp`、`text/plain`（SDP 文本）或 `multipart/form-data` 及查询参数（如 `?intent=quicksilver&architecture=avas`）至内核；成功后从 `x-kin-realtime-call-id` / `Location` 解析 `call_id`，以 1 小时有界 TTL 登记 `call_id -> (api_key_id, node_id/account_ref, env_generation, binding_generation)`。
 - **Sideband `GET /v1/realtime?call_id=…` 与 `GET /v1/realtime/calls/:call_id`（WebSocket Upgrade）**：普通 HTTP GET 返回 `426 websocket_upgrade_required`。升级前先鉴权并强制比对 `call_id` 归属（未知返回 `404 realtime_call_not_found`，跨 Key 返回 `403 realtime_call_forbidden`），再按登记的账号与 `binding_generation` 精准路由至原内核实例，经 UDS HTTP/1.1 WebSocket 双向透传所有帧；上游 404/410 立即清理登记，断连释放并发与连接句柄。支持 `?style=realtime_query|realtime_calls|live`。
 - **挂断 `POST /v1/realtime/calls/:call_id/hangup`（别名 `/realtime/calls/:call_id/hangup`）**：先鉴权并强制比对 `call_id` 归属（跨 Key 返回 `403 realtime_call_forbidden`），精准路由至原内核账号；上游 2xx/404/410 立即清理登记。
 
@@ -513,6 +566,29 @@ Claude Code Usage Policy `API Error`（含内核报成 400 的）不换号、不
 `pool_overloaded` 是 HTTP 529、`type: overloaded_error`，总带 `retry-after`（秒，至少 1）：优先取相关 VM 最早的席位宽限到期，其次已知恢复时刻（冷却、RPM 窗口），都没有时为 1。排队已满时立即返回，不入队。OpenAI 槽仍是自己的 429 `pool_overloaded`。续接 `previous_response_id` 的 Responses 请求只能在原 GPT 账号上继续；该账号已不可用时返回 `409 response_not_portable`，请带完整上下文重新发起。
 
 客户端断开不计 SLA、不处罚账号。
+
+### Claude 订阅账号的外来会话检查
+
+管理面板 `/console#/settings/pool` →「辅助设置」→「拒绝外来会话」。应用到草稿并保存后生效。建议升级后先观察，再根据请求日志中的「风控与审核裁决」决定是否强制执行。升级时不从旧日志或调度粘性记录推断可信会话，已有会话可能需要新建。
+
+`PUT /api/panel/routing` 示例
+
+```json
+{"pool":{"reject_foreign_session":"observe","foreign_session_retention_days":30}}
+```
+
+| 模式 | 遇到没有本地可信记录的历史会话 |
+|---|---|
+| `off`（默认） | 不检查，也不登记 |
+| `observe` | 放行并标记 `intercept.foreign_session=unknown_history`，本次成功也不登记 |
+| `enforce` | 在投递给 Claude VM 前返回 400 `foreign_session_rejected`，提示使用 `/clear` 或新建会话 |
+
+分组池粘性设置及 `PATCH /api/panel/pools/:id` 的 `reject_foreign_session` 可覆盖全局模式，传 `null` 恢复继承。回落到不同池时，入口池与实际池取较严格的模式。仅检查统一推理路径中实际发给 Claude 订阅 VM 的请求，含兼容协议。API 端点、其他平台和管理员钉选诊断不参与。本功能不限制已登记会话换号，也不改变出站 UUID 重建。
+
+- 出现助手回复、工具调用或结果、思考块、已识别的压缩续聊标记、`previous_response_id` 等即视为携带历史。普通用户文本中的引用无法可靠判断来源。
+- 同一平台用户可跨密钥续聊，无用户归属时按密钥隔离。授权检查照常执行。优先识别入站会话 ID，缺少时使用首轮用户内容、系统提示及工具定义派生摘要。相同开场可能匹配，提示或工具变化可能造成未命中。已验证的 Claude Code 子代理可沿用同一用户已登记的父会话。
+- 观察和强制模式只在无历史的正常首轮成功后登记。流式响应以首个有效业务帧为准。失败请求、辅助调用和本地探测不建立信任。命中后成功续聊会刷新时间。查询失败时观察模式记录 `lookup_failed`，强制模式返回 503 `session_verification_unavailable`。成功后写入失败会记录服务端警告，下一轮可能被拒绝。
+- PostgreSQL 迁移 060 新增 `claude_session_trust`，仅存作用域内的会话摘要与最后成功时间。全局 `foreign_session_retention_days` 支持 7、30、90、180 或 0（默认永久）。查询时判断是否过期，成功写入时分批清理过期记录。关闭功能不会清空已登记记录。
 
 ### 新号隔离窗口
 

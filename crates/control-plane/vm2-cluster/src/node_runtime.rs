@@ -408,6 +408,12 @@ impl SlotRuntime for NodeSlotRuntime {
             if Self::node_of(vm).is_none() {
                 return self.inner.destroy(vm, reclaim_seat).await;
             }
+            let id = vm.get("id").map(JsValue::to_js_string).unwrap_or_default();
+            if !id.is_empty() {
+                // N2: Always invalidate cached prepared-dir entries on teardown so a reset/reboot
+                // on the same SSH connection cannot skip recreating the directory & generation marker.
+                self.state.prepared.forget_vm(&id);
+            }
             let r = destroy_remote_slot(&self.mgr, vm).await;
             let ok = r["teardownConfirmed"] == serde_json::json!(true);
             Destroy {
@@ -830,7 +836,12 @@ impl ClusterRefreshPublisher {
 
 #[async_trait::async_trait]
 impl vm2_oauth::worker::RefreshPublisher for ClusterRefreshPublisher {
-    async fn after_refresh(&self, vm_id: &str, slot_dir: &Path) -> Result<(), String> {
+    async fn after_refresh(
+        &self,
+        vm_id: &str,
+        slot_dir: &Path,
+        _refreshed: bool,
+    ) -> Result<(), String> {
         self.publish_with_tries(vm_id, slot_dir, self.tries).await
     }
 }

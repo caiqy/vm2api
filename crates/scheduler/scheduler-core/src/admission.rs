@@ -6,7 +6,9 @@
 //! from actual scheduling behavior.
 
 use crate::account_cap::AccountConcurrency;
-use crate::daily_gate::{DailySessionLedger, next_day_reset_ms, timezone_offset_minutes};
+use crate::daily_gate::{
+    DailySessionLedger, SessionGateLimits, next_day_reset_ms, timezone_offset_minutes,
+};
 use crate::node_state::{
     BAN_PROBE_MIN_INTERVAL_MS, COLD_INSPECT_FLAGS, FLAG_HOST_MEM_PRESSURE, FLAG_INACTIVE_HOURS,
     FLAG_NEW_SESSIONS_BLOCKED, FLAG_SINK_RATE_LIMIT, HARD_UNAVAIL_FLAGS, NodeMetricsSnapshot,
@@ -19,8 +21,8 @@ use scheduler_proto::{
     AcquireRequest, ActiveHoursWindow, AnthropicQuotaPolicy, BackendNodeConfig, BanRecoveryState,
     CodexQuotaPolicy, ExcludeReason, ExcludedEntry, MemberRole, ModelFamily, NodeKey,
     NodeQuotaOverride, NodeType, PoolAvailabilityState, PoolBindingMode, PoolConfig,
-    PoolMemberConfig, PoolRole, Provider, ProviderScope, RestrictReason, TransientBanExplain,
-    UnavailableReason,
+    PoolMemberConfig, PoolRole, Provider, ProviderScope, RestrictReason, ScopedSessionKey,
+    TransientBanExplain, UnavailableReason,
 };
 use smallvec::SmallVec;
 use std::cmp::Reverse;
@@ -430,7 +432,6 @@ pub(crate) fn valid_image_scope(req: &AcquireRequest) -> bool {
         && scope.allowed_models.contains(&req.model)
         && scope.pool_binding_mode == PoolBindingMode::StrictPool
         && !req.origin_pool_id.is_empty()
-        && !req.origin_pool_id.starts_with("__virtual_")
         && scope.default_pool_id.as_ref() == Some(&req.origin_pool_id)
         && scope.allowed_pool_ids.as_slice() == std::slice::from_ref(&req.origin_pool_id)
         && !scope.allowed_node_keys.is_empty()
@@ -762,8 +763,9 @@ pub(crate) fn is_quota_near_limit_for_cooldown(
 
 #[allow(clippy::too_many_arguments)]
 fn evaluate_daily_gate(
-    daily_limit: u32,
+    limits: SessionGateLimits,
     tz: &str,
+    pool: &PoolConfig,
     node: &BackendNodeConfig,
     st: Option<&NodeMutable>,
     req_opt: Option<&AcquireRequest>,
@@ -772,53 +774,96 @@ fn evaluate_daily_gate(
     now_ms: u64,
     out: &mut NodeClassification,
 ) {
-    if daily_limit > 0 {
+    if !limits.is_off() {
         let acc_key = DailySessionLedger::account_key(node);
         let node_used = st.map(|s| s.daily_sessions_used).unwrap_or(0);
+        let daily_full = || {
+            limits.daily > 0
+                && daily_ledger
+                    .map(|l| l.effective_used(&acc_key, node_used, tz, now_ms))
+                    .unwrap_or(node_used)
+                    >= limits.daily
+        };
+        // Daily exhaustion lasts until the day rolls over; an hourly-only block lifts when
+        // the oldest session in the rolling hour ages out.
+        let blocked_until = |daily_full: bool| {
+            if daily_full {
+                next_day_reset_ms(now_ms, tz)
+            } else {
+                daily_ledger
+                    .map(|l| l.next_hourly_release_ms(&acc_key, now_ms))
+                    .unwrap_or(now_ms + 60_000)
+            }
+        };
         match req_opt {
             None => {
-                let used = daily_ledger
-                    .map(|l| l.effective_used(&acc_key, node_used, tz, now_ms))
-                    .unwrap_or(node_used);
-                if used >= daily_limit {
+                let d_full = daily_full();
+                let h_full = limits.hourly > 0
+                    && daily_ledger
+                        .is_some_and(|l| l.hourly_used(&acc_key, now_ms) >= limits.hourly);
+                if d_full || h_full {
                     out.push_restrict(RestrictReason::NewSessionsBlocked);
                     out.restricted_band = out.restricted_band.max(2);
                     out.dispatchable_now = false;
-                    out.note_until(next_day_reset_ms(now_ms, tz), now_ms);
+                    out.note_until(blocked_until(d_full), now_ms);
                 }
             }
             Some(req) => {
                 let is_summary_fork = req.is_ephemeral_probe
                     && req.session_id_source.as_deref() == Some("summary_fork");
+                // A Codex child thread whose root is online here is charged to that root, the
+                // same root `reserve` verifies, even when the root itself holds no daily entry.
+                let root_online = st
+                    .zip(DailySessionLedger::codex_child_root(req))
+                    .is_some_and(|(st, root)| {
+                        st.has_seat_for(
+                            &ScopedSessionKey::for_api_key(
+                                &pool.id,
+                                req.model_family,
+                                &req.api_key_scope.api_key_id,
+                                root,
+                            ),
+                            now_ms,
+                        )
+                    });
                 let exempt = req.is_admin_diagnostic
                     || continuing_own_session
+                    || root_online
                     || is_summary_fork
                     || (node.node_type == NodeType::CodexVm && req.is_ephemeral_probe);
                 let ok = daily_ledger
                     .map(|l| {
-                        l.is_available(
+                        l.is_available_gated(
                             &acc_key,
-                            daily_limit,
+                            limits,
                             node_used,
-                            Some(&DailySessionLedger::session_key(
+                            Some(&DailySessionLedger::request_session_key(
                                 node.node_type,
-                                &req.api_key_scope.api_key_id,
-                                &req.session_id,
+                                req,
+                                |k| l.is_session_continuing_for_account(&acc_key, k, now_ms),
                             )),
                             exempt,
                             tz,
                             now_ms,
                         )
                     })
-                    .unwrap_or(exempt || node_used < daily_limit);
+                    .unwrap_or(exempt || limits.daily == 0 || node_used < limits.daily);
                 if !ok {
+                    let d_full = daily_full();
                     out.push_restrict(RestrictReason::NewSessionsBlocked);
                     out.restricted_band = out.restricted_band.max(2);
                     out.dispatchable_now = false;
-                    out.note_until(next_day_reset_ms(now_ms, tz), now_ms);
+                    out.note_until(blocked_until(d_full), now_ms);
                     if out.exclude_reason.is_none() {
                         out.exclude_reason = Some(ExcludeReason::NewSessionBlocked);
-                        out.exclude_detail = Some("daily_session_limit".to_owned());
+                        out.exclude_detail = Some(
+                            if d_full {
+                                "daily_session_limit"
+                            } else {
+                                "hourly_session_limit"
+                            }
+                            .to_owned(),
+                        );
                     }
                 }
             }
@@ -944,15 +989,19 @@ fn evaluate_anthropic_gates(
     }
 
     // 2. Daily session creation gate (node-level restriction for `/live` + request-level check for Stage 0)
-    let daily_limit = DailySessionLedger::resolve_limit(
-        Some(policy),
-        node,
-        effective_plan_tier,
-        effective_override,
-    );
+    let daily_limit = SessionGateLimits {
+        daily: DailySessionLedger::resolve_limit(
+            Some(policy),
+            node,
+            effective_plan_tier,
+            effective_override,
+        ),
+        hourly: DailySessionLedger::resolve_hourly_limit(Some(policy), node, effective_plan_tier),
+    };
     evaluate_daily_gate(
         daily_limit,
         policy.quota.daily_session_gate.reset_timezone.as_str(),
+        pool,
         node,
         st,
         req_opt,
@@ -1075,6 +1124,29 @@ fn evaluate_gemini_group_gates(
     now_ms: u64,
     out: &mut NodeClassification,
 ) {
+    if let Some(health) = &st.gemini_health {
+        let Some(req) = req_opt else { return };
+        let keys =
+            applicable_gemini_group_keys(req.model_group.as_deref(), req.quota_group.as_deref());
+        for finding in &health.groups {
+            let blocked = match &finding.scope {
+                credential_health::Scope::QuotaGroup(group) => keys.contains(&group.as_str()),
+                credential_health::Scope::Model(model) => req.model.as_str() == model,
+                credential_health::Scope::Account => false,
+            };
+            if blocked {
+                out.push_restrict(RestrictReason::QuotaGateReached);
+                out.dispatchable_now = false;
+                out.exclude_reason = Some(ExcludeReason::QuotaExhausted);
+                out.exclude_detail = finding.message.clone();
+                if let credential_health::Recovery::Probe { next_probe_at_ms } = finding.recovery {
+                    out.note_until(next_probe_at_ms, now_ms);
+                }
+                return;
+            }
+        }
+        return;
+    }
     match req_opt {
         None => {
             // Node-level `/live`: restricted ONLY when model_group_quotas is non-empty AND
@@ -1332,11 +1404,11 @@ pub fn classify_node_with_state(
         }
         if !st.effective_schedulable() && !is_timed_all_api_keys_cooling(st) {
             cls.push_unavailable(classify_unschedulable_reason(
-                st.unschedulable_reason.as_deref(),
+                st.effective_reason().as_deref(),
             ));
             cls.exclude_reason = Some(ExcludeReason::NotSchedulable);
             cls.exclude_detail = Some(
-                st.unschedulable_reason
+                st.effective_reason()
                     .as_deref()
                     .unwrap_or("unschedulable")
                     .to_owned(),
@@ -1638,13 +1710,15 @@ pub fn classify_node_with_state(
                 }
                 cls.restricted_band = cls.restricted_band.max(2);
                 cls.dispatchable_now = false;
+                let hit5 = block5 && metrics.quota_util_5h_pct >= lim5;
+                let hit7 = block7 && metrics.quota_util_7d_pct >= lim7;
                 if let Some(st) = st_opt {
-                    if block5 && metrics.quota_util_5h_pct >= lim5 {
+                    if hit5 {
                         if let Some(r5) = st.effective_quota_5h_reset_at_ms() {
                             cls.note_until(r5, now_ms);
                         }
                     }
-                    if block7 && metrics.quota_util_7d_pct >= lim7 {
+                    if hit7 {
                         if let Some(r7) = st.effective_quota_7d_reset_at_ms() {
                             cls.note_until(r7, now_ms);
                         }
@@ -1652,15 +1726,20 @@ pub fn classify_node_with_state(
                 }
                 if cls.exclude_reason.is_none() {
                     cls.exclude_reason = Some(ExcludeReason::QuotaExhausted);
-                    cls.exclude_detail = Some(format!(
-                        "quota_5h={:.1}%>={:.1}%(block={}),quota_7d={:.1}%>={:.1}%(block={})",
-                        metrics.quota_util_5h_pct,
-                        lim5,
-                        block5,
-                        metrics.quota_util_7d_pct,
-                        lim7,
-                        block7
-                    ));
+                    let mut reasons = Vec::new();
+                    if hit5 {
+                        reasons.push(format!(
+                            "quota_5h={:.1}%>={lim5:.1}%(block=true)",
+                            metrics.quota_util_5h_pct
+                        ));
+                    }
+                    if hit7 {
+                        reasons.push(format!(
+                            "quota_7d={:.1}%>={lim7:.1}%(block=true)",
+                            metrics.quota_util_7d_pct
+                        ));
+                    }
+                    cls.exclude_detail = Some(reasons.join(","));
                 }
             } else if node.node_type == NodeType::CodexVm
                 && codex_new_sessions_blocked(node, st_opt, &metrics, &snap.raw.codex_quota, now_ms)
@@ -1703,8 +1782,9 @@ pub fn classify_node_with_state(
             .map(|q| q.quota.daily_session_gate.reset_timezone.as_str())
             .unwrap_or("UTC");
         evaluate_daily_gate(
-            snap.raw.codex_quota.daily_session_limit,
+            SessionGateLimits::daily_only(snap.raw.codex_quota.daily_session_limit),
             tz,
+            pool,
             node,
             st_opt,
             req_opt,
@@ -1914,6 +1994,7 @@ pub(crate) fn openai_degraded_request_exempt(
         return true;
     }
     if req.protocol == "openai.images"
+        && req.api_key_scope.resource_routes.is_empty()
         && !req.api_key_scope.allowed_node_keys.is_empty()
         && req
             .api_key_scope
@@ -2200,10 +2281,9 @@ pub fn filter_members_detailed_with_recovery_window<'a>(
         }
     };
 
-    let compiled_opt = snap.get_pool_compiled(&pool.id);
     let continuation_home = bound_continuation_home(req, continuing_node);
 
-    for (member_idx, member) in pool.members.iter().enumerate() {
+    for member in &pool.members {
         if continuation_home.is_some_and(|home| *home != member.node_key) {
             continue;
         }
@@ -2262,9 +2342,7 @@ pub fn filter_members_detailed_with_recovery_window<'a>(
         }
 
         // Legacy per-node allowlist intersection
-        if !req.api_key_scope.allowed_node_keys.is_empty()
-            && !req.api_key_scope.allowed_node_keys.contains(&node.node_key)
-        {
+        if !key_allows_node(pool, node, req) {
             if collect_explain {
                 excluded.push(ExcludedEntry {
                     pool_id: pool.id.clone(),
@@ -2394,14 +2472,10 @@ pub fn filter_members_detailed_with_recovery_window<'a>(
             continue;
         }
 
-        let node_rt = compiled_opt
-            .and_then(|ci| {
-                ci.members
-                    .iter()
-                    .find(|cm| cm.member_idx == member_idx)
-                    .and_then(|cm| cm.node_rt.clone())
-            })
-            .or_else(|| snap.get_node_rt(&node.node_key).cloned())
+        // A resource route can retain only a subset of the compiled pool's members.
+        let node_rt = snap
+            .get_node_rt(&node.node_key)
+            .cloned()
             .or_else(|| nodes.get(&node.node_key).map(|r| Arc::clone(&r)));
 
         // A capability mismatch must never enter the all-cooled probeOne path.
@@ -2428,15 +2502,13 @@ pub fn filter_members_detailed_with_recovery_window<'a>(
             && (node.node_type != NodeType::CodexVm
                 || snap.raw.codex_quota.daily_session_limit > 0)
             && daily_ledger.is_some_and(|l| {
-                l.is_session_continuing_for_account(
-                    &DailySessionLedger::account_key(node),
-                    &DailySessionLedger::session_key(
-                        node.node_type,
-                        &req.api_key_scope.api_key_id,
-                        &req.session_id,
-                    ),
-                    now_ms,
-                )
+                let acc_key = DailySessionLedger::account_key(node);
+                let known = |k: &str| l.is_session_continuing_for_account(&acc_key, k, now_ms);
+                known(&DailySessionLedger::request_session_key(
+                    node.node_type,
+                    req,
+                    known,
+                ))
             });
         let continuing = continuing_node == Some(&node.node_key);
         let continuing_known_session =
@@ -2574,6 +2646,19 @@ pub fn filter_members_detailed_with_recovery_window<'a>(
     (admitted, excluded, earliest_until_ms)
 }
 
+fn key_allows_node(pool: &PoolConfig, node: &BackendNodeConfig, req: &AcquireRequest) -> bool {
+    let scope = &req.api_key_scope;
+    if !scope.resource_routes.is_empty() && req.jev_downgrade_pool_id.as_ref() == Some(&pool.id) {
+        // The engine has verified the downgrade target. Trust extends to accounts only.
+        return node.node_type != NodeType::ApiEndpoint
+            || scope
+                .resource_routes
+                .iter()
+                .any(|r| r.node_keys.contains(&node.node_key));
+    }
+    scope.allowed_node_keys.is_empty() || scope.allowed_node_keys.contains(&node.node_key)
+}
+
 /// Request-level static compatibility check (for `PoolAdmissionQueue` handoff filtering before taking node lock).
 pub fn request_matches_static_node(
     pool: &PoolConfig,
@@ -2589,9 +2674,7 @@ pub fn request_matches_static_node(
     {
         return false;
     }
-    if !req.api_key_scope.allowed_node_keys.is_empty()
-        && !req.api_key_scope.allowed_node_keys.contains(&node.node_key)
-    {
+    if !key_allows_node(pool, node, req) {
         return false;
     }
     if tenant_owner_mismatch(
@@ -3505,6 +3588,7 @@ mod overload_reason_split_tests {
             owner_id: node.owner_id.clone(),
             strict_tenant_only: true,
             allowed_models: vec![req.model.clone()],
+            resource_routes: Vec::new(),
             image_model_ids: Some(vec![req.model.to_string(), snapshot.into()]),
         };
         let engine = crate::SchedulerEngine::new(Default::default());
@@ -3678,6 +3762,7 @@ mod api_endpoint_protocol_tests {
             protocol: CompactString::from(protocol),
             machine_id: None,
             session_id: CompactString::const_new("sess-1"),
+            raw_session_id: None,
             legacy_session_id: None,
             session_id_source: None,
             parent_session_id: None,
@@ -4207,6 +4292,14 @@ mod api_endpoint_protocol_tests {
             adm_reg_img.is_empty(),
             "unpinned regular API key must not bypass openai_degraded even on image protocol"
         );
+        regular_img_req.api_key_scope.allowed_node_keys = vec![node.node_key.clone()];
+        assert!(openai_degraded_request_exempt(&regular_img_req, &node));
+        regular_img_req.api_key_scope.resource_routes = vec![scheduler_proto::ResourceRoute {
+            pool_id: pool.id.clone(),
+            node_keys: vec![node.node_key.clone()],
+            preferred: false,
+        }];
+        assert!(!openai_degraded_request_exempt(&regular_img_req, &node));
 
         // 3. Admin diagnostic / test-chat request is exempt.
         let mut diag_req = regular_req.clone();
@@ -4248,6 +4341,94 @@ mod api_endpoint_protocol_tests {
             1,
             "manual recovery must restore regular scheduling"
         );
+    }
+
+    /// An `all_resources` image key routes through the built-in virtual pools. A degraded,
+    /// weight-1 Codex account there must stay eligible for the image key and nobody else.
+    #[test]
+    fn image_key_admits_degraded_weight_one_member_of_builtin_virtual_pool() {
+        let now = 1_770_000_000_000u64;
+        let node = BackendNodeConfig {
+            node_key: CompactString::const_new("codex_vm:vm-virtual"),
+            node_type: NodeType::CodexVm,
+            node_id: CompactString::const_new("vm-virtual"),
+            provider: Provider::Openai,
+            protocol: Some(CompactString::const_new("openai_responses")),
+            owner_id: None,
+            plan_tier: Some(CompactString::const_new("plus")),
+            weight_tier_mode: WeightTierMode::Manual,
+            weight_tier: 1,
+            auto_weight_tier: None,
+            sub_weight: 10,
+            supported_models: vec![],
+            capacity: NodeCapacityConfig {
+                max_concurrency: 4,
+                max_sessions: 8,
+                ..Default::default()
+            },
+            enabled: true,
+            temp_unschedulable_until_ms: None,
+            temp_unschedulable_reason: None,
+            quota_override: None,
+            model_allowlist: vec![],
+            active_hours_window: None,
+            account_session_key: None,
+            has_spendable_credits: None,
+            codex_credits_expires_at_ms: None,
+            codex_credits_balance: None,
+        };
+        let snap = IndexedSnapshot::from_config(ConfigSnapshot {
+            config_version: 1,
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("__virtual_codex__"),
+                provider_scope: ProviderScope::Openai,
+                enabled: true,
+                members: vec![PoolMemberConfig {
+                    node_key: node.node_key.clone(),
+                    node_type: NodeType::CodexVm,
+                    node_id: node.node_id.clone(),
+                    enabled: true,
+                    member_role: MemberRole::Active,
+                    weight_tier_override: None,
+                    sub_weight_override: None,
+                    prompt_mask_override: None,
+                    member_order: 0,
+                }],
+                ..Default::default()
+            }],
+            nodes: vec![node.clone()],
+            ..Default::default()
+        });
+        let pool = &snap.raw.pools[0];
+        let nodes: DashMap<NodeKey, Arc<NodeRuntimeState>> = DashMap::new();
+        let rt = Arc::new(NodeRuntimeState::new());
+        rt.apply_telemetry_synced(&scheduler_proto::NodeTelemetryUpdate {
+            node_key: node.node_key.clone(),
+            openai_degraded_restricted: Some(true),
+            ..Default::default()
+        });
+        nodes.insert(node.node_key.clone(), rt);
+        let mut image = acq_req("gpt-image-2", ModelFamily::Openai, "openai.images");
+        image.origin_pool_id = pool.id.clone();
+        image.api_key_scope = scheduler_proto::ApiKeyScope {
+            api_key_id: "images".into(),
+            pool_binding_mode: PoolBindingMode::StrictPool,
+            default_pool_id: Some(pool.id.clone()),
+            allowed_pool_ids: vec![pool.id.clone()],
+            allowed_models: vec!["gpt-image-2".into()],
+            resource_routes: Vec::new(),
+            image_model_ids: Some(vec!["gpt-image-2".into()]),
+            owner_id: Some(CompactString::const_new(PLATFORM_OWNER_SENTINEL)),
+            strict_tenant_only: true,
+            allowed_node_keys: vec![node.node_key.clone()],
+        };
+        assert!(valid_image_scope(&image));
+        let (admitted, excluded) = filter_members(&snap, pool, &image, &nodes, now);
+        assert_eq!(admitted.len(), 1, "excluded={excluded:?}");
+        let mut regular = acq_req("gpt-6.3-astra", ModelFamily::Openai, "openai.responses");
+        regular.origin_pool_id = pool.id.clone();
+        let (admitted, _) = filter_members(&snap, pool, &regular, &nodes, now);
+        assert!(admitted.is_empty(), "standard keys keep the degraded gate");
     }
 
     #[tokio::test]

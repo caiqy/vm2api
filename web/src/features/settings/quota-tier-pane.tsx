@@ -13,7 +13,6 @@ import {
   HardDrive,
   Info,
   MessageSquare,
-  ServerCog,
 } from 'lucide-react'
 import { validTimezone, zoneNowLabel } from '@/lib/timezone'
 import { isCodexVm } from '@/lib/vm-kind'
@@ -21,11 +20,7 @@ import { Button } from '@/components/ui/button'
 import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
 import { vmsListQueryOptions } from '@/features/vm/queries'
-import {
-  CONC_STEPS,
-  RPM_STEPS,
-  withCurrent,
-} from '@/features/vm/scheduling-steps'
+import { RPM_STEPS, withCurrent } from '@/features/vm/scheduling-steps'
 import { TimezonePicker } from '@/features/vm/timezone-picker'
 import {
   PlatformAccountList,
@@ -35,6 +30,7 @@ import {
 import {
   DAILY_SESSION_LIMIT_MAX,
   DAILY_SESSION_STEPS,
+  HOURLY_SESSION_STEPS,
   DAILY_SESSION_TIER_META,
   type Obj,
   dailySessionGateError,
@@ -55,7 +51,7 @@ import {
 import { SettingsDialog } from './settings-dialog'
 import { useSettingsDialog } from './use-settings-dialog'
 
-type DialogKind = 'gates' | 'concurrency' | 'rpm' | 'daily_sessions' | 'details'
+type DialogKind = 'gates' | 'rpm' | 'daily_sessions' | 'details'
 
 const TIERS: { key: QuotaTierKey; label: string; hint: string }[] = [
   { key: 'default', label: '默认', hint: '未知套餐或没有凭证的账号' },
@@ -66,15 +62,14 @@ const TIERS: { key: QuotaTierKey; label: string; hint: string }[] = [
 const TIER_DEFAULTS: Record<
   QuotaTierKey,
   {
-    max_concurrency: number
     max_rpm: number
     limit_5h: number
     limit_7d: number
   }
 > = {
-  default: { max_concurrency: 2, max_rpm: 0, limit_5h: 0.85, limit_7d: 0.8 },
-  pro: { max_concurrency: 2, max_rpm: 0, limit_5h: 0.85, limit_7d: 0.8 },
-  max: { max_concurrency: 4, max_rpm: 0, limit_5h: 0.95, limit_7d: 0.95 },
+  default: { max_rpm: 0, limit_5h: 0.85, limit_7d: 0.8 },
+  pro: { max_rpm: 0, limit_5h: 0.85, limit_7d: 0.8 },
+  max: { max_rpm: 0, limit_5h: 0.95, limit_7d: 0.95 },
 }
 
 const REQUEST_BODY_DEFAULT_MIB = 32
@@ -102,6 +97,7 @@ function cloneQuotaDraft(source: Obj): Obj {
           ? rawGate.reset_timezone
           : normalized.reset_timezone,
       tier_limits: { ...normalized.tier_limits },
+      hourly_tier_limits: { ...normalized.hourly_tier_limits },
     },
   }
 }
@@ -443,47 +439,6 @@ function ClaudeGates({
   )
 }
 
-function ClaudeConcurrency({
-  tier,
-  tiers,
-  onTier,
-  onChange,
-}: {
-  tier: QuotaTierKey
-  tiers: Record<QuotaTierKey, QuotaTierPolicy>
-  onTier: (next: QuotaTierKey) => void
-  onChange: (patch: QuotaTierPolicy) => void
-}) {
-  const policy = tiers[tier] || {}
-  const value = numberOf(
-    policy.max_concurrency,
-    TIER_DEFAULTS[tier].max_concurrency
-  )
-  return (
-    <TierTabs idPrefix='claude-concurrency' tier={tier} onTier={onTier}>
-      <StepperSetting
-        id={`claude-${tier}-concurrency`}
-        label='同时请求数'
-        desc='每个账号的在飞请求数；Claude 分档至少保留 1 个。'
-        value={value}
-        min={1}
-        max={256}
-        fallback={TIER_DEFAULTS[tier].max_concurrency}
-        onChange={(max_concurrency) => onChange({ max_concurrency })}
-      />
-      <ChipGroup
-        label='同时请求数常用值'
-        value={value}
-        options={withCurrent(
-          CONC_STEPS.filter(([next]) => next > 0),
-          value
-        )}
-        onChange={(max_concurrency) => onChange({ max_concurrency })}
-      />
-    </TierTabs>
-  )
-}
-
 function ClaudeRpm({
   tier,
   tiers,
@@ -543,6 +498,7 @@ function ClaudeDailySessionGate({
       enabled,
       reset_timezone: tzValue,
       tier_limits: { ...normalized.tier_limits },
+      hourly_tier_limits: { ...normalized.hourly_tier_limits },
       ...patch,
     })
 
@@ -550,6 +506,14 @@ function ClaudeDailySessionGate({
     patchGate({
       tier_limits: {
         ...normalized.tier_limits,
+        [key]: Math.min(DAILY_SESSION_LIMIT_MAX, Math.max(0, Math.round(next))),
+      },
+    })
+
+  const setHourlyLimit = (key: DailySessionTierKey, next: number) =>
+    patchGate({
+      hourly_tier_limits: {
+        ...normalized.hourly_tier_limits,
         [key]: Math.min(DAILY_SESSION_LIMIT_MAX, Math.max(0, Math.round(next))),
       },
     })
@@ -562,8 +526,9 @@ function ClaudeDailySessionGate({
             启用每日新会话闸门
           </Label>
           <p className='text-xs leading-5 text-muted-foreground'>
-            按自然日限制单个 Anthropic / Claude 账号新建主会话的总数。达到上限后
-            仅拦截新会话落入该账号（子代理的新会话同样计入），既有会话的续接继续放行，跨日自动恢复。
+            按自然日（可再叠加滚动 1 小时）限制单个 Anthropic / Claude
+            账号新建主会话的数量。任一上限触顶后仅拦截新会话落入该账号（子代理的新会话同样计入），既有会话的续接继续放行；日上限跨日恢复，小时上限在最早一个会话满
+            60 分钟后逐个释放。
           </p>
         </div>
         <Switch
@@ -615,21 +580,24 @@ function ClaudeDailySessionGate({
         }
       >
         <div className='border-b px-3 py-2.5'>
-          <div className='text-sm font-medium'>按账号等级配置每日上限</div>
+          <div className='text-sm font-medium'>
+            按账号等级配置每日 / 每小时上限
+          </div>
           <p className='text-xs leading-5 text-muted-foreground'>
-            0 表示该等级不限（不会回落到「默认」）；单实例可在 VM
-            调度弹窗单独覆盖。
+            0 表示该等级不限（不会回落到「默认」）；每小时按滚动 60
+            分钟计数，两个上限同时生效。单实例可在 VM 调度弹窗单独覆盖每日上限。
             {!enabled ? ' 当前总开关未启用，可先预设各等级上限再开启。' : ''}
           </p>
         </div>
         <div className='divide-y'>
           {DAILY_SESSION_TIER_META.map((item) => {
             const value = normalized.tier_limits[item.key]
+            const hourly = normalized.hourly_tier_limits[item.key]
             return (
               <div key={item.key} className='space-y-2 px-3 py-3'>
                 <StepperSetting
                   id={`claude-daily-session-${item.key}`}
-                  label={item.label}
+                  label={`${item.label} · 每日`}
                   desc={item.hint}
                   value={value}
                   min={0}
@@ -643,6 +611,23 @@ function ClaudeDailySessionGate({
                   value={value}
                   options={withCurrent(DAILY_SESSION_STEPS, value)}
                   onChange={(next) => setTierLimit(item.key, next)}
+                />
+                <StepperSetting
+                  id={`claude-hourly-session-${item.key}`}
+                  label={`${item.label} · 每小时`}
+                  desc='滚动 60 分钟内新建会话数'
+                  value={hourly}
+                  min={0}
+                  max={DAILY_SESSION_LIMIT_MAX}
+                  unit='个'
+                  fallback={0}
+                  onChange={(next) => setHourlyLimit(item.key, next)}
+                />
+                <ChipGroup
+                  label={`${item.label}每小时新会话常用值`}
+                  value={hourly}
+                  options={withCurrent(HOURLY_SESSION_STEPS, hourly)}
+                  onChange={(next) => setHourlyLimit(item.key, next)}
                 />
               </div>
             )
@@ -829,16 +814,6 @@ export function QuotaTierPane({
           fable_share: numberOf(weekly.fable_share, 0.5),
         },
       })
-    } else if (dialog === 'concurrency') {
-      TIERS.forEach(({ key }) => {
-        const policy = draftTiers[key] || {}
-        onChange(key, {
-          max_concurrency: numberOf(
-            policy.max_concurrency,
-            TIER_DEFAULTS[key].max_concurrency
-          ),
-        })
-      })
     } else if (dialog === 'rpm') {
       TIERS.forEach(({ key }) => {
         const policy = draftTiers[key] || {}
@@ -860,13 +835,11 @@ export function QuotaTierPane({
   const title =
     dialog === 'gates'
       ? '配额闸线'
-      : dialog === 'concurrency'
-        ? '同时请求数'
-        : dialog === 'rpm'
-          ? '请求速率'
-          : dialog === 'daily_sessions'
-            ? '每日新会话闸门'
-            : '生效账号与当前实例覆盖'
+      : dialog === 'rpm'
+        ? '请求速率'
+        : dialog === 'daily_sessions'
+          ? '每日新会话闸门'
+          : '生效账号与当前实例覆盖'
 
   return (
     <div className='space-y-4'>
@@ -887,19 +860,6 @@ export function QuotaTierPane({
             pending={pendingCards ? !!pendingCards.gates : pending}
             disabled={saving}
             onClick={openDialog('gates')}
-          />
-          <QuotaSummary
-            icon={ServerCog}
-            title='同时请求数'
-            value={tierSummary(
-              tiers,
-              (policy, key) =>
-                `${numberOf(policy.max_concurrency, TIER_DEFAULTS[key].max_concurrency)}`
-            )}
-            desc='每个账号的在飞请求数'
-            pending={pendingCards ? !!pendingCards.concurrency : pending}
-            disabled={saving}
-            onClick={openDialog('concurrency')}
           />
           <QuotaSummary
             icon={Gauge}
@@ -976,19 +936,6 @@ export function QuotaTierPane({
               }))
             }
             onWeeklyExpanded={setWeeklyExpanded}
-          />
-        ) : null}
-        {dialog === 'concurrency' ? (
-          <ClaudeConcurrency
-            tier={tier}
-            tiers={draftTiers}
-            onTier={setTier}
-            onChange={(patch) =>
-              setDraftTiers((current) => ({
-                ...current,
-                [tier]: { ...current[tier], ...patch },
-              }))
-            }
           />
         ) : null}
         {dialog === 'rpm' ? (

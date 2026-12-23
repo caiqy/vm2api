@@ -579,7 +579,7 @@ Claude `routing.quota` 的 5h/7d 闸分三段（`critical_band` 默认 0.05，`g
 
 内置正则覆盖 NSFW、蒸馏、破解、破限，支持通过 `rules[]` 逐条编辑、禁用或删除（仅传 `null` 或 `[]` 时回退内置规则）。比较的是用户自己写下的正文，不含 user 轮里的 `tool_result` / `*_tool_result` / `function_call_output`，也不含 `system`、`instructions`、`# Environment` 和已闭合的 `<system-reminder>`。JEV 决策模型只看这些用户正文；多轮时当前用户句再附在末尾。普通硬正则命中默认返回 HTTP 400 `policy_blocked`（不可重试，`details.retryable: false`，避免 Claude Code 将 403 误判为登录失效），不 hop、不写入拒答缓存，仅拒绝本次请求而不封设备或会话（其中 `nsfw` 类别强制计入设备阶梯封禁，思考泄露类蒸馏硬正则仅按配置时长封锁当前会话）。JEV 决策模型命中后不 hop、不写入拒答缓存：临界单次拦截返回 HTTP 400 `policy_blocked`；设备或会话被封禁（临时或永久）一律返回 HTTP 400 `refusal_guard`，不带 `Retry-After`、不伪装成 `pool_overloaded`，会话封禁的文案随「商业 400 提示」预设；`jev:distill`（按配置时长封会话）首次命中返回蒸馏规则里配置的回复，同会话后续请求返回 `refusal_guard`；模型不可用且 `fail_open` 为 false 时返回 HTTP 503（`overloaded_error` / `policy_blocked`），不封设备。上游 `content_policy` / `content_filter` / `cyber_policy` / `moderation_blocked` / `safety_violation` / `usage_policy` 同样入库。仅 admin。
 
-账号范围（`account_platform_plans[]`、`account_ids[]`，都可为空）把关卡收窄到部分槽位。每一项是 `平台:套餐`，例如 `claude:max`、`gpt:plus`、`gpt:business`；`none` 是没标注套餐。Claude 的 Max/Pro 与虚拟机列表相同（usage 里有 Fable 就是 Max，盖过落盘的 Pro）。指定账号收槽位 id、邮箱或名称，和勾选取并集，全空 = 所有账号都进关卡。所有公网推理入口已统一在选槽前基于候选账号做静态范围预判，不再等待具体槽位（`count_tokens` 亦在本地估算短路前完成前置风控拦截，不再选槽）；一旦配置了账号范围，候选槽位均不命中范围的请求直接跳过关卡。没有范围时 GPT 看 `openai_platform_enabled`（默认关），Google / Gemini 看 `google_platform_enabled`（默认关）。`GET` / `PUT` 都回 `account_scope.account_platform_plan_options`（带当前槽位数）和槽位清单（每条有 `scope_key`）。旧的 `account_types` 不再参与判断；只写过 `account_plan_types`、还没有 `account_platform_plans` 的配置会收成对应的 GPT 套餐（`none` 同时包含两边的未标注）。
+账号范围（`account_platform_plans[]`、`account_ids[]`，都可为空）把关卡收窄到部分槽位。每一项是 `平台:套餐`，例如 `claude:max`、`gpt:plus`、`gpt:business`；`none` 是没标注套餐。Claude 的 Max/Pro 与虚拟机列表相同（usage 里有 Fable 就是 Max，盖过落盘的 Pro）。指定账号收槽位 id、邮箱或名称，和勾选取并集，也可写 `google:ultra` 或 `claude:all` / `gpt:all` / `google:all`；指定账号另收账号 id，不区分大小写。全空 = 只有 Anthropic（Claude）账号进关卡，OpenAI 看 `openai_platform_enabled`（默认关），Google / Gemini 看 `google_platform_enabled`（默认关），第三方 API 渠道只能指定账号。范围按调度器实际选中的账号判定，对封禁、拒答缓存、硬规则和 JEV 全部生效，范围外不拦截也不写回。`GET` / `PUT` 都回 `account_scope.account_platform_plan_options`（带当前槽位数）和槽位清单（每条有 `scope_key`）。旧的 `account_types` 不再参与判断；只写过 `account_plan_types`、还没有 `account_platform_plans` 的配置会收成对应的 GPT 套餐（`none` 同时包含两边的未标注）。
 
 
 ## 密钥 / 日志
@@ -817,6 +817,28 @@ sessionKey / 授权码导入必须走该槽 SOCKS5。
 - 可用性：控制面每 5 秒独立探测 gate，不依赖 SSH。`direct_link.state` 为 `ok`（近期探测成功）、`down`（探测失败，原因见 `error`）、`pending`（没有有效结果或未固定证书）；`gate_error` 记录部署失败原因。SSH 暂断时，已建立的 TLS 流不依赖 SSH，且新请求只有通过槽位内核健康检查才会继续走该 VM。SSH 认证或主机密钥错误不按暂断处理。Docker、终端和节点管理仍需要 SSH；gate 可达不代表出口可达。
 - 回退：gate 回复 `OK` 之前不转发业务字节，此阶段失败可回退到同一 VM 的 SSH。两个通道均不可用时，已有会话在原调度预算内等待，超时返回 `503 cluster_slot_reconnecting`（响应已进入 SSE 时发错误事件），保留会话绑定。已可能投递的请求不自动重放或换号，无法确认结果时返回 `502 cluster_delivery_unconfirmed`；已开始的流以错误事件结束，不补成功终止符，也不续传。
 - 本机 Docker 桥：每个节点在 `<data>/cluster/<id>/docker.sock`（0600）监听，`docker -H unix://…/docker.sock ps` 直接操作远端 daemon。数据目录所在文件系统不支持 unix socket（如 WSL `/mnt/*`）时设 `VM2API_CLUSTER_SOCKET_DIR`。
+
+## 机器（普通 Docker 机器，仅 admin）
+
+和账号槽位无关的普通机器。`:host` 填 `local`（控制面所在主机）或已接入的 Linux 节点 ID。
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/machines/:host` | `{ address, machines, jobs }`。只列出带 `vm2api.machine` 标签的容器。`address` 是外部访问这台主机用的地址，本机未设 `PUBLIC_HOST` 时为 `null` |
+| POST | `/machines/:host` | 创建 `{ kind: "docker", image, cpus?, memory_mb?, name?, ports?, env?, restart?, cmd? }`，返回 202 和后台任务 |
+| GET | `/machines/:host/usage` | `{ <容器 ID>: { cpu, memory } }`，只含运行中的机器。`cpu` 是正在使用的核数，`memory` 是字节。读不到的那一台为 `null`，不影响其他机器 |
+| POST | `/machines/:host/:id/{start,stop,restart}` | 开机、关机、重启，返回 202 |
+| POST | `/machines/:host/:id/resize` | `{ cpus, memory_mb, current: { cpus, memory } }`，返回 202。`current` 必填，是改之前在列表里看到的值，没设上限填 `null`；和机器现在的大小不一致时返回 `409 size_changed`，不做修改。任务开始后会再核对一次，这时才发现不一致的，任务以同样的提示失败，也不做修改 |
+| GET | `/machines/:host/:id/logs?tail=` | `{ tty, lines: [{ stream, text }] }`，tail 1–5000 |
+| DELETE | `/machines/:host/:id` | 删除机器和其中的数据，返回 202 |
+| DELETE | `/machines/:host/jobs/:job` | 清掉一条已结束的记录 |
+
+- 所有针对单台机器的操作都先核对标签，不带 `vm2api.machine` 的容器返回 `403 not_a_machine`。
+- 创建、开关机、改大小和删除都是后台任务，进度和失败原因在列表的 `jobs` 里。`status` 为 `running`、`failed` 或 `done`。成功的任务直接消失，失败的（`error`）和成功但有提醒的（`notice`，例如改大小时 Docker 的警告）保留到清掉或对同一台机器再次操作。同一台机器同时只能有一个任务，创建期间也算，否则返回 `409 machine_busy`。
+- `inspected` 为 `false` 表示这台机器的配置没读到，此时 `cpus`、`memory`、`ports` 的 `null` 不代表「没设上限」或「没开端口」。
+- 镜像没准备好、容器没建成，或 Docker 明确返回启动失败，才算创建失败，会删掉已经建出来的容器。Docker 确认启动之后，或启动请求没有回应时，机器一律保留；启动后退出了、正在反复重启或没能确认状态的，在 `notice` 里说明。面板中途重启时留下的容器仍带标签，会出现在列表里，可以删除。
+- 不填 `cpus`、`memory_mb` 表示不设上限。填了就必须是正数，且不超过宿主机总量，否则返回 `400 invalid_size`。
+- 只填系统镜像（`debian`、`ubuntu` 等）而没有启动命令时，会自动加上让它保持运行的命令。
 
 ## 账号生命周期与死亡槽自动关机
 

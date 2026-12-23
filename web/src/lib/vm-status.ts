@@ -3,6 +3,7 @@ import type { Vm } from '@/types/panel-vm'
 import type { StatusTone } from '@/types/status'
 import { expiresAtToMs, pct } from '@/lib/format'
 import { geminiAccountStatus } from '@/lib/gemini-account-status'
+import { isPlanHidden } from '@/lib/gemini-plan'
 import {
   verdictPrimaryView,
   type VerdictPrimaryView,
@@ -374,11 +375,25 @@ export function vmSessionOccupancy(vm: Vm): VmSessionOccupancy | null {
     }
   }
   if (isCodexVm(vm)) {
-    const used = Number(vm.sessions?.active ?? vm.session_active ?? 0) || 0
+    const used =
+      vm.online_sessions != null && vm.held_sessions != null
+        ? vm.online_sessions + vm.held_sessions
+        : Number(vm.sessions?.active ?? vm.session_active ?? 0) || 0
     const rawMax =
       Number(vm.sessions?.max ?? vm.session_max ?? vm.max_sessions ?? 0) || 0
     const max = rawMax > 0 ? rawMax : null
-    const sessions = Array.isArray(vm.sessions?.items) ? vm.sessions.items : []
+    const items = Array.isArray(vm.sessions?.items) ? vm.sessions.items : []
+    const sessions =
+      vm.online_sessions == null || vm.held_sessions == null
+        ? items
+        : items.filter(
+            (seat) =>
+              seat.state === 'active' ||
+              Number(seat.inflight) > 0 ||
+              Number(seat.subagents_running) > 0 ||
+              Number(seat.subagents_queued) > 0 ||
+              (seat.state === 'held' && Number(vm.held_sessions) > 0)
+          )
     return {
       kind: 'codex',
       used,
@@ -399,6 +414,18 @@ export function vmSessionOccupancy(vm: Vm): VmSessionOccupancy | null {
     isFull: max > 0 && used >= max,
     label: '会话占位',
   }
+}
+
+export function sessionBreakdown(vm: Vm): string {
+  const total = vmSessionOccupancy(vm)?.used
+  if (
+    vm.online_sessions == null ||
+    vm.held_sessions == null ||
+    (total && vm.online_sessions === 0 && vm.held_sessions === 0)
+  ) {
+    return total == null ? '' : `占用 ${total}`
+  }
+  return `在线 ${vm.online_sessions} · 保留中 ${vm.held_sessions}`
 }
 
 /** Claude / OpenAI / Gemini 会话占位悬浮说明。 */
@@ -428,17 +455,17 @@ export function seatTitle(vm: Vm): string {
           const state =
             seat.state === 'active' || reqCount > 0
               ? reqCount > 1
-                ? `进行中 ×${reqCount}`
-                : '进行中'
+                ? `在线 ×${reqCount}`
+                : '在线'
               : seat.state === 'held'
-                ? '粘性保留'
+                ? '保留中'
                 : '占用'
           return `#${Number(seat.index)} ${short || '—'} ${state}`
         })
       parts.push(labels.join(' · '))
     }
     if (queued) parts.push(`排队 ${queued}`)
-    return parts.join(' · ')
+    return [...parts, sessionBreakdown(vm)].filter(Boolean).join(' · ')
   }
   const used = Number(vm.seats_used) || 0
   const parts = [`会话占位 ${used}/${Number(vm.seats_max) || 0}`]
@@ -452,9 +479,9 @@ export function seatTitle(vm: Vm): string {
         const short = id.length > 13 ? `${id.slice(0, 8)}…${id.slice(-4)}` : id
         const state =
           seat.state === 'active'
-            ? '进行中'
+            ? '在线'
             : seat.state === 'held'
-              ? '交接'
+              ? '保留中'
               : '占用'
         const children =
           seat.subagents_max == null
@@ -465,7 +492,7 @@ export function seatTitle(vm: Vm): string {
     parts.push(labels.join(' · '))
   }
   if (queued) parts.push(`排队 ${queued}`)
-  return parts.join(' · ')
+  return [...parts, sessionBreakdown(vm)].filter(Boolean).join(' · ')
 }
 
 /**
@@ -483,7 +510,7 @@ export function vmRequestingCount(
   for (const seat of vm.seat_sessions) {
     const inflight = Number(seat.inflight) || 0
     if (inflight > 0) total += inflight
-    else if (seat.state === 'active') total += 1
+    else if (seat.state === 'active' && !seat.subagents_running) total += 1
   }
   return total
 }
@@ -497,7 +524,8 @@ export function vmCooldownTitle(vm: Vm): string {
 }
 
 function enforcedVerdictView(vm: Vm | undefined): VerdictPrimaryView | null {
-  if (vm?.health_mode !== 'enforce' || !vm.health_verdict) return null
+  if (vm?.gemini || vm?.health_mode !== 'enforce' || !vm.health_verdict)
+    return null
   return verdictPrimaryView(vm.health_verdict)
 }
 
@@ -852,15 +880,20 @@ function restrictionTone(vm: Vm | undefined): StatusTone | null {
     const reason = String(
       vm.restriction_reason || vm.availability?.reason || reasons[0] || ''
     )
-    // 只拦新会话（每日新会话上限 / 会话占位已满 / 窗口已满 / 临近闸线）：已入座会话照常在跑。
+    // 只拦新会话（每日 / 每小时新会话上限 / 会话占位已满 / 窗口已满 / 临近闸线）：已入座会话照常在跑。
     if (
       vm.restriction_scope === 'new_session' ||
       reasons.includes('new_sessions_blocked')
     ) {
-      if (/daily_session/.test(reason)) {
+      if (/daily_session|hourly_session/.test(reason)) {
         return {
           key: 'daily_session',
-          text: restrictionLabel(vm, '今日新会话上限'),
+          text: restrictionLabel(
+            vm,
+            /hourly_session/.test(reason)
+              ? '近 1 小时新会话上限'
+              : '今日新会话上限'
+          ),
           cls: 'caution',
         }
       }
@@ -1159,6 +1192,10 @@ export function teamSeat(seatTier: string | null | undefined): TeamSeat | null {
 }
 
 export function claudeTier(vm: Vm | undefined): StatusTone {
+  if (isPlanHidden(vm)) {
+    const text = isCodexVm(vm) ? 'GPT' : vm?.gemini ? 'Gemini' : 'Claude'
+    return { key: 'hidden', label: text, cls: 'none', text }
+  }
   if (isCodexVm(vm)) {
     if (!vm?.has_token)
       return { key: 'none', label: '—', cls: 'none', text: '—' }
@@ -1302,17 +1339,7 @@ export function mainPoolCounts(
  * 这台槽的凭证是不是已经废了（吊销 / 过期 / 后端判定不可调度）。
  */
 export function vmCredDead(vm: Vm): boolean {
-  if (vm.gemini) {
-    if (vm.gemini.auth_state === 'reauth_required') return true
-    if (
-      vm.unavailable_reasons?.some(
-        (r) => r === 'permanent_ban' || r === 'auth_dead'
-      )
-    ) {
-      return true
-    }
-    return false
-  }
+  if (vm.gemini) return vm.gemini.account_health?.status === 'reauth_required'
   if (parkedGrantDeath(vm) || vmRevoked(vm)) return true
   if (unschedulableTone(vm) != null) return true
   if (
@@ -1334,9 +1361,7 @@ export function vmCredDead(vm: Vm): boolean {
 export function vmManuallyOff(vm: Vm): boolean {
   if (availabilityStateOf(vm) !== 'unavailable' || vmCredDead(vm)) return false
   if (vm.gemini) {
-    return (
-      vm.gemini.auth_state === 'disabled' || vm.gemini.schedulable === false
-    )
+    return vm.gemini.operator_disabled === true
   }
   return (
     vm.schedule_state === 'off' ||
@@ -1448,6 +1473,18 @@ export function localProxyText(
   const name =
     String(opts.nodeName || '').trim() || String(opts.nodeId || '').trim()
   return name ? `${name}local代理` : '当前VPS local代理'
+}
+
+/**
+ * 槽位所在节点的显示名。`revealNode` 为假（页面能力不允许看节点）时一律返回通用的
+ * `local`，不读后端可能残留的 `node_name` / `node_id`。
+ */
+export function slotNodeLabel(
+  vm: Pick<Vm, 'node_name' | 'node_id'> | null | undefined,
+  revealNode: boolean
+): string {
+  if (!revealNode) return 'local'
+  return vm?.node_name || vm?.node_id || 'local'
 }
 
 /** Prefer the API's `node_name` field (present only for admin). */

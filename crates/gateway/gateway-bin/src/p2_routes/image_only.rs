@@ -3,7 +3,7 @@ mod delivery;
 mod settlement;
 
 use super::{
-    ImageBridgeRendered, ImageRouteError, MAX_ACTION_RESPONSE_BYTES,
+    ActionRisk, ImageBridgeRendered, ImageRouteError, MAX_ACTION_RESPONSE_BYTES,
     acquire_action_conc_and_recheck_quota, action_failure_report, action_timeouts_for_codex,
     build_sanitized_codex_op_headers, codex_account_ref,
     image_routes::{ImageSnapshot, eligible_image_routes},
@@ -19,11 +19,18 @@ use axum::extract::ConnectInfo;
 use axum::http::{HeaderMap, HeaderValue, header, request::Parts};
 use axum::response::{IntoResponse, Response};
 use gateway_ir::{ImageModelSpec, ImageOperation, ImageProvider, WireProtocol};
-use gateway_store::ApiKeyAuthRecord;
+use gateway_store::{ApiKeyAuthRecord, IMAGE_ALL_RESOURCES, VmRuntimeRecord};
 use gateway_upstream::{CodexBodyStream, LeaseGuard};
 use serde_json::{Value, json};
 use settlement::Settlement;
 use tokio::time::Instant;
+
+/// Upstream identity of the selected image node. Host-managed Gemini environments have no VM
+/// record, so the environment id doubles as the VM and account id, as in the standard path.
+pub(super) struct ImageTarget {
+    vm_id: String,
+    account_id: String,
+}
 
 pub(crate) struct ImageRequest {
     pub protocol: WireProtocol,
@@ -202,6 +209,17 @@ impl ImageRequest {
             deadline,
         )
         .await?;
+        let mut risk = ActionRisk::admit(
+            dp,
+            &key,
+            &parts.headers,
+            &acquire.request_id,
+            "openai.images",
+            &acquire.model,
+            &acquire.origin_pool_id,
+            acquire.model_family,
+            &self.body,
+        )?;
         let connection = parts
             .extensions
             .get::<ConnectInfo<GatewayConnection>>()
@@ -225,9 +243,17 @@ impl ImageRequest {
             .acquire_with_deadline(acquire, Some(deadline))
             .await
             .map_err(schedule_error_to_response)?;
+        let mut lease = Some(LeaseGuard::with_node(
+            dp.engine.clone(),
+            selected.lease_id.clone(),
+            selected.selected_node.node_key.clone(),
+        ));
+        // A conflicting downgrade is refused inside the review; an image key never reselects.
+        let passed = risk.review(dp, &selected, &mut lease, deadline).await?;
+        let (true, Some(mut lease)) = (passed, lease) else {
+            return Err(ImageRouteError::PolicyConflict.into_response());
+        };
         let node = selected.selected_node;
-        let mut lease =
-            LeaseGuard::with_node(dp.engine.clone(), selected.lease_id, node.node_key.clone());
         let snapshot = ImageSnapshot::load(dp, &key, &parts.headers)
             .await
             .map_err(IntoResponse::into_response)?;
@@ -244,13 +270,36 @@ impl ImageRequest {
         {
             return Err(ImageRouteError::Unavailable.into_response());
         }
-        let vm = dp
-            .fleet_store
-            .get_vm(&node.node_id)
-            .ok_or_else(|| ImageRouteError::Unavailable.into_response())?;
-        lease.set_exit_id(vm.exit_id());
+        // `all_resources` only: host-managed Gemini environments have no VM record, so dispatch
+        // by environment id like the standard Gemini images path. Codex slots and bound keys
+        // always need their VM record.
+        let vm = dp.fleet_store.get_vm(&node.node_id);
+        if vm.is_none()
+            && !(google && key.policy_str("pool_binding_mode") == Some(IMAGE_ALL_RESOURCES))
+        {
+            return Err(ImageRouteError::Unavailable.into_response());
+        }
+        let exit_id = vm.as_deref().and_then(VmRuntimeRecord::exit_id);
+        lease.set_exit_id(exit_id.clone());
+        let target = ImageTarget {
+            vm_id: node.node_id.to_string(),
+            account_id: vm
+                .as_deref()
+                .and_then(|v| v.account_id.as_deref())
+                .unwrap_or(&node.node_id)
+                .to_owned(),
+        };
         let mut bill = Settlement::reserve(
-            dp, &key, &self, &parts, &vm, id, quote, permit, inflight, deadline,
+            dp,
+            &key,
+            &self,
+            &parts,
+            &target,
+            id,
+            quote,
+            permit,
+            (inflight, risk.guard.take()),
+            deadline,
         )
         .await?;
         let (first, idle, _) = action_timeouts_for_codex(dp);
@@ -260,41 +309,53 @@ impl ImageRequest {
                 "x-request-id",
                 HeaderValue::from_str(id).map_err(|_| invalid())?,
             );
-            let account = vm.account_id.as_deref().unwrap_or(&node.node_id);
             headers.insert(
                 "x-account-id",
-                HeaderValue::from_str(account).map_err(|_| invalid())?,
+                HeaderValue::from_str(&target.account_id).map_err(|_| invalid())?,
             );
             dp.failover
                 .gemini_client()
-                .dispatch_images(Some(&vm), self.kind, &self.body, &headers, first, idle)
+                .dispatch_images(
+                    vm.as_deref(),
+                    self.kind,
+                    &self.body,
+                    &headers,
+                    first,
+                    idle,
+                    node.gemini_binding.as_deref(),
+                )
                 .await
-                .map(|r| (r.status, r.body))
+                .map(|r| (r.status, r.headers, r.body))
         } else {
             let op = if self.kind == "edits" {
                 "images_edit"
             } else {
                 "images_generate"
             };
-            let generation = resolve_codex_env_generation(dp, &vm).await;
+            let vm = vm
+                .as_deref()
+                .ok_or_else(|| ImageRouteError::Unavailable.into_response())?;
+            let generation = resolve_codex_env_generation(dp, vm).await;
             let headers = build_sanitized_codex_op_headers(&parts.headers, false, &vm.vm_id);
             dp.failover
                 .codex_client()
                 .dispatch_account_op(
-                    &vm,
-                    codex_account_ref(&vm),
+                    vm,
+                    codex_account_ref(vm),
                     op,
                     generation,
                     Some(id),
                     Some(&self.body),
+                    // `validate_references` only lets inline images through.
+                    None,
                     &headers,
                     first,
                     idle,
                 )
                 .await
-                .map(|r| (r.status, r.body))
+                .map(|r| (r.status, r.headers, r.body))
         };
-        let (status, body) = upstream.map_err(|err| {
+        let (status, headers, body) = upstream.map_err(|err| {
             bill.row.upstream_status = Some(i32::from(err.http_status()));
             error(err.http_status(), "image_upstream_failed")
         })?;
@@ -302,7 +363,7 @@ impl ImageRequest {
         if !status.is_success() {
             lease.release_failure(
                 scheduler_proto::ReleaseOutcome::Error,
-                action_failure_report(status.as_u16(), None, None, None, vm.exit_id(), None),
+                action_failure_report(status.as_u16(), None, None, None, exit_id, None),
                 None,
             );
             return Err(error(
@@ -314,16 +375,20 @@ impl ImageRequest {
                 "image_upstream_failed",
             ));
         }
-        if self.stream && !self.bridge && bill.quote.rates.is_none() {
-            return delivery::stream_fixed(body, bill, connection, deadline, lease).await;
-        }
         let (data, boundaries) = if self.stream && !self.bridge {
+            let reader = delivery::EventReader::new(body, &headers);
+            if bill.quote.rates.is_none() {
+                return delivery::stream_fixed(reader, bill, connection, deadline, lease).await;
+            }
             bill.outcome = "cancelled";
-            let result = delivery::read_sse(body, &mut bill).await;
+            let result = delivery::read_sse(reader, &mut bill).await;
             bill.outcome = "failed";
             result?
         } else {
-            let mut payload = self.read_json(body).await?;
+            let mut payload = self.read_json(body).await.map_err(|rejection| {
+                rejection.warn(&bill, "JSON", None);
+                broken()
+            })?;
             if redacted {
                 gateway_sanitize::redactor::NativeRedactor::restore_json_value(&mut payload, &map);
             }
@@ -350,13 +415,13 @@ impl ImageRequest {
         Ok(response)
     }
 
-    async fn read_json(&self, mut body: CodexBodyStream) -> Result<Value, Response> {
+    async fn read_json(&self, mut body: CodexBodyStream) -> Result<Value, delivery::Rejection> {
         let bytes = body
             .collect_bounded(MAX_ACTION_RESPONSE_BYTES)
             .await
-            .map_err(|_| broken())?;
-        let mut payload: Value = serde_json::from_slice(&bytes).map_err(|_| broken())?;
-        delivery::validate_json(&mut payload, self.model.id, self.n).ok_or_else(broken)?;
+            .map_err(|_| "body_read_failed")?;
+        let mut payload: Value = serde_json::from_slice(&bytes).map_err(|_| "invalid_json")?;
+        delivery::validate_json(&mut payload, self.model.id, self.n)?;
         Ok(payload)
     }
 

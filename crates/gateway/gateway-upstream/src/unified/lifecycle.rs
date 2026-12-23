@@ -265,8 +265,12 @@ pub fn gemini_first_byte_budget_ms(
     routing_raw: &Value,
     raw_body: &[u8],
 ) -> u64 {
-    let (fb, _) = eff_cfg.resolve_gemini_timeouts_ms(routing_raw);
     let tokens = crate::gemini_timeout_scope::estimate_input_tokens_from_raw(raw_body);
+    gemini_budget(eff_cfg, routing_raw, tokens)
+}
+
+fn gemini_budget(eff_cfg: &FailoverConfig, routing_raw: &Value, tokens: u64) -> u64 {
+    let (fb, _) = eff_cfg.resolve_gemini_timeouts_ms(routing_raw);
     let fb = crate::gemini_timeout_scope::adaptive_first_byte_timeout_ms(fb, tokens);
     let gap_header =
         gateway_platform::google_interactions::GoogleAiPlanConfig::from_routing_json(routing_raw)
@@ -283,11 +287,22 @@ pub fn keepalive_pre_commit_deadline_ms(
     is_gemini: bool,
     raw_body: &[u8],
 ) -> u64 {
+    keepalive_deadline(eff_cfg, routing_raw, is_gemini, || {
+        crate::gemini_timeout_scope::estimate_input_tokens_from_raw(raw_body)
+    })
+}
+
+pub(super) fn keepalive_deadline(
+    eff_cfg: &FailoverConfig,
+    routing_raw: &Value,
+    is_gemini: bool,
+    estimate: impl FnOnce() -> u64,
+) -> u64 {
     let base = eff_cfg.total_retry_deadline_ms.max(1);
     if !is_gemini {
         return base;
     }
-    let budget = gemini_first_byte_budget_ms(eff_cfg, routing_raw, raw_body)
+    let budget = gemini_budget(eff_cfg, routing_raw, estimate())
         .saturating_add(crate::gemini_timeout_scope::KERNEL_FIRST_BYTE_GRACE_MS)
         .saturating_add(KEEPALIVE_PRE_COMMIT_MARGIN_MS);
     base.max(budget)
@@ -316,6 +331,22 @@ pub fn plan_pre_commit_keepalive(
     routing_raw: &Value,
     panel_diagnostics: bool,
 ) -> Option<PreCommitKeepalivePlan> {
+    plan_keepalive(
+        endpoint_kind,
+        headers,
+        routing_raw,
+        panel_diagnostics,
+        || extract_inbound_facts(endpoint_kind, raw_body, headers).is_ok_and(|f| f.stream),
+    )
+}
+
+fn plan_keepalive(
+    endpoint_kind: &InboundEndpointKind,
+    headers: &HeaderMap,
+    routing_raw: &Value,
+    panel_diagnostics: bool,
+    streaming: impl FnOnce() -> bool,
+) -> Option<PreCommitKeepalivePlan> {
     if panel_diagnostics
         || endpoint_kind.is_count_tokens()
         || matches!(
@@ -325,8 +356,7 @@ pub fn plan_pre_commit_keepalive(
     {
         return None;
     }
-    let facts = extract_inbound_facts(endpoint_kind, raw_body, headers).ok()?;
-    if !facts.stream {
+    if !streaming() {
         return None;
     }
     let interval_ms = gateway_proto::stream_keepalive_ms(Some(routing_raw), Some(15_000));
@@ -353,6 +383,90 @@ pub fn plan_pre_commit_keepalive(
     })
 }
 
+/// Keep the wire facts tied to the exact headers, endpoint and bytes that produced them.
+/// A failed probe is delivered by the normal pre-dispatch error path after admission.
+pub struct UnifiedIngress {
+    ctx: UnifiedRequestContext,
+    parsed: Option<Result<Arc<ParsedInbound>, super::WireError>>,
+}
+
+impl From<UnifiedRequestContext> for UnifiedIngress {
+    fn from(ctx: UnifiedRequestContext) -> Self {
+        Self { ctx, parsed: None }
+    }
+}
+
+impl UnifiedIngress {
+    fn parse(ctx: &UnifiedRequestContext) -> Result<Arc<ParsedInbound>, super::WireError> {
+        ParsedInbound::from_raw(
+            ctx.endpoint_kind.clone(),
+            ctx.raw_body.clone(),
+            &ctx.headers,
+        )
+        .map(Arc::new)
+    }
+
+    pub fn keepalive(
+        &mut self,
+        routing: &Value,
+        panel_diagnostics: bool,
+    ) -> Option<PreCommitKeepalivePlan> {
+        let ctx = &self.ctx;
+        plan_keepalive(
+            &ctx.endpoint_kind,
+            &ctx.headers,
+            routing,
+            panel_diagnostics,
+            || {
+                self.parsed
+                    .get_or_insert_with(|| Self::parse(ctx))
+                    .as_ref()
+                    .is_ok_and(|p| p.facts.stream)
+            },
+        )
+    }
+
+    pub fn raw_json(&mut self) -> Option<Arc<Value>> {
+        match self.parsed.get_or_insert_with(|| Self::parse(&self.ctx)) {
+            Ok(parsed) => parsed.raw_json_arc(),
+            // The image bridge historically accepts valid JSON even on a failed facts probe.
+            Err(_) => serde_json::from_slice(&self.ctx.raw_body)
+                .ok()
+                .map(Arc::new),
+        }
+    }
+
+    pub fn context(&self) -> &UnifiedRequestContext {
+        &self.ctx
+    }
+
+    pub fn keepalive_deadline_ms(&mut self, config: &FailoverConfig, routing: &Value) -> u64 {
+        // HTTP applies the wider outer deadline until routing determines the model family.
+        keepalive_deadline(config, routing, true, || {
+            if !crate::gemini_timeout_scope::needs_token_estimate(self.ctx.raw_body.len()) {
+                return 0;
+            }
+            self.raw_json()
+                .as_deref()
+                .map_or(0, crate::gemini_timeout_scope::estimate_input_tokens)
+        })
+    }
+
+    pub fn into_context(self) -> UnifiedRequestContext {
+        self.ctx
+    }
+
+    pub(super) fn into_parts(
+        self,
+    ) -> (
+        UnifiedRequestContext,
+        Result<Arc<ParsedInbound>, super::WireError>,
+    ) {
+        let parsed = self.parsed.unwrap_or_else(|| Self::parse(&self.ctx));
+        (self.ctx, parsed)
+    }
+}
+
 /// Encodes a terminal error with the inbound protocol's own stream encoder, for a request whose
 /// `200 text/event-stream` was already committed by pre-first-byte keepalive.
 pub fn encode_pre_commit_stream_error(
@@ -374,6 +488,7 @@ pub fn encode_pre_commit_stream_error(
 }
 
 pub(super) struct ClientCancelDropState {
+    pub(super) request_store: Option<Arc<dyn gateway_store::AuthStore>>,
     pub(super) log_cfg: ResolvedRequestLog,
     pub(super) requested_model: String,
     pub(super) stream: bool,
@@ -401,6 +516,13 @@ pub(super) struct ClientCancelDropState {
 }
 
 impl ClientCancelDropState {
+    pub(super) fn billing_store<'a>(
+        &'a self,
+        fallback: &'a Arc<dyn gateway_store::AuthStore>,
+    ) -> &'a Arc<dyn gateway_store::AuthStore> {
+        self.request_store.as_ref().unwrap_or(fallback)
+    }
+
     pub(super) fn reset_attempt_observed_billing(&mut self) {
         self.observed_usage = FlatUsage::default();
         self.extra_billing = ExtraBillingUsage::default();
@@ -464,6 +586,7 @@ impl ClientCancelDropGuard {
             ctx: ctx.clone(),
             started_at,
             state: ClientCancelDropState {
+                request_store: None,
                 log_cfg: ResolvedRequestLog::default(),
                 requested_model: String::new(),
                 stream: false,
@@ -537,7 +660,7 @@ impl Drop for ClientCancelDropGuard {
             .or(req_service_tier.as_deref());
         let billing = match (&self.billing_deps, self.state.target_channel) {
             (Some(deps), Some(target_channel)) => Some(CancelledUsageBilling {
-                auth_store: &deps.auth_store,
+                auth_store: self.state.billing_store(&deps.auth_store),
                 price_catalog: &deps.price_catalog,
                 inbound_json,
                 target_channel,
@@ -580,7 +703,7 @@ impl Drop for ClientCancelDropGuard {
             if let Some(deps) = &self.billing_deps
                 && let Ok(handle) = tokio::runtime::Handle::try_current()
             {
-                let auth_store = Arc::clone(&deps.auth_store);
+                let auth_store = Arc::clone(self.state.billing_store(&deps.auth_store));
                 let inflight_token = deps.inflight_token.clone();
                 handle.spawn(async move {
                     let _inflight = inflight_token;

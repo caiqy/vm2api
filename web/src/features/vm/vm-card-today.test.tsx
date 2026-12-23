@@ -3,27 +3,16 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { Vm } from '@/types/panel-vm'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
-import { VmDetailCard } from './vm-detail-card'
-import { VmRowDetail } from './vm-row-detail'
+import { codexAccountTimes } from './codex-account-times'
+import { VmDrawerBody } from './vm-drawer'
 
 vi.mock('./vm-actions-context', () => ({ useVmActions: () => ({}) }))
 vi.mock('@tanstack/react-router', () => ({
   Link: ({ children }: { children?: ReactNode }) => <a>{children}</a>,
 }))
-vi.mock('@/components/ui/dialog', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('@/components/ui/dialog')>()),
-  DialogContent: ({ children }: { children: ReactNode }) => <>{children}</>,
-}))
-
 const vm = { id: 'vm-01', today_cost: 1.25, today_requests: 3 } as Vm
 
-function render(node: ReactNode) {
-  return renderToStaticMarkup(
-    <QueryClientProvider client={new QueryClient()}>{node}</QueryClientProvider>
-  )
-}
-
-async function renderLoaded(node: ReactNode) {
+function renderDrawer(slot: Vm) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   })
@@ -35,40 +24,58 @@ async function renderLoaded(node: ReactNode) {
     top_errors: [],
   })
   return renderToStaticMarkup(
-    <QueryClientProvider client={client}>{node}</QueryClientProvider>
+    <QueryClientProvider client={client}>
+      <VmDrawerBody vm={slot} now={0} />
+    </QueryClientProvider>
   )
 }
 
-describe('VM card today cost wording', () => {
-  it('names Shanghai-calendar spend as Beijing time', async () => {
-    const card = render(<VmDetailCard vm={vm} onOpenChange={() => undefined} />)
-    const row = await renderLoaded(
-      <VmRowDetail
-        vm={vm}
-        now={0}
-        onOpenDetail={() => undefined}
-        id='vm-row-detail-vm-01'
-      />
-    )
+describe('抽屉里的成本口径', () => {
+  it('names Shanghai-calendar spend as Beijing time', () => {
+    const html = renderDrawer(vm)
+    expect(html).toContain('今日 · 北京时间')
+    expect(html).toContain('$1.25')
+    expect(html).toContain('近 7 天')
+    expect(html).toContain('7 天额度窗口')
+    expect(html).toContain('7 天额度窗口 · 成功 / 失败')
+    expect(html).toContain('每请求 · 7 天额度窗口')
+    expect(html).not.toContain('>7D</button>')
+    expect(html).not.toContain('7D 成功 / 失败')
+    expect(html).not.toContain('每请求 · 7D')
+    expect(html).toContain('有请求的时间段')
+    expect(html).toContain('1 段 · 每段 30 分钟')
+    expect(html).not.toContain('有请求时长')
+  })
 
-    for (const html of [card, row]) {
-      expect(html).toContain('今日 · 北京时间')
-      expect(html).toContain('$1.25')
+  it('keeps Codex quota and credential timestamps independent across panel versions', () => {
+    const refresh = Date.parse('2026-12-19T08:00:00Z')
+    const sample = '2026-12-19T09:00:00Z'
+    const vm = { id: 'codex', platform: 'openai', refreshed_at: refresh }
+    const refreshed = new Date(refresh).toLocaleString()
+    const sampled = new Date(sample).toLocaleString()
+    const values = (slot: Vm) => codexAccountTimes(slot).map((row) => row.value)
+    expect(values(vm)).toEqual(['—', '—'])
+    for (const quota_updated_at of [sample, Date.parse(sample)]) {
+      const slot = {
+        ...vm,
+        quota_updated_at,
+        last_probe: { ok: true, at: '2026-12-19T12:00:00Z' },
+      }
+      expect(values(slot)).toEqual([refreshed, sampled])
+      expect(values({ ...slot, refreshed_at: null })).toEqual(['—', sampled])
+      expect(values({ ...slot, quota_updated_at: null })).toEqual([
+        refreshed,
+        '—',
+      ])
     }
-    expect(card).toContain('7 天窗口请求')
-    expect(card).toContain('7 天窗口 · 成功 / 失败')
-    expect(card).not.toContain('7D 请求')
-    expect(card).not.toContain('7D 窗口')
-    expect(row).toContain('近 7 天')
-    expect(row).toContain('7 天额度窗口')
-    expect(row).toContain('7 天额度窗口 · 成功 / 失败')
-    expect(row).toContain('每请求 · 7 天额度窗口')
-    expect(row).not.toContain('>7D</button>')
-    expect(row).not.toContain('7D 成功 / 失败')
-    expect(row).not.toContain('每请求 · 7D')
-    expect(row).toContain('有请求的时间段')
-    expect(row).toContain('1 段 · 每段 30 分钟')
-    expect(row).not.toContain('有请求时长')
+    const cached = {
+      via: 'passive-headers',
+      data_at: sample,
+      at: '2026-12-19T12:00:00Z',
+    }
+    expect(codexAccountTimes(vm, { last_probe: cached })[1]?.value).toBe(
+      sampled
+    )
   })
 
   it('shows all four Codex times and uses the worker expiry on legacy panels', () => {
@@ -84,9 +91,7 @@ describe('VM card today cost wording', () => {
       refreshed_at: '2026-12-20T02:00:00Z',
     }
     const sample = Date.parse('2026-12-21T03:00:00Z')
-    const renderCard = (slot: Vm) =>
-      render(<VmDetailCard vm={slot} onOpenChange={() => undefined} />)
-    const card = renderCard({ ...codex, quota_updated_at: sample })
+    const card = renderDrawer({ ...codex, quota_updated_at: sample })
     const worker = new Date('2026-12-20T01:00:00Z').toLocaleString()
     const refreshed = new Date('2026-12-20T02:00:00Z').toLocaleString()
     const expires = new Date('2026-12-30T01:00:00Z').toLocaleString()
@@ -101,22 +106,20 @@ describe('VM card today cost wording', () => {
     expect(card).toContain(refreshed)
     expect(card).toContain('额度采样')
     expect(card).toContain(new Date(sample).toLocaleString())
-    const legacy = renderCard(codex)
+    const legacy = renderDrawer(codex)
     expect(legacy).toContain(worker)
     expect(legacy).not.toContain(expires)
     expect(legacy).not.toContain(refreshed)
   })
 
-  it('shows account lifetime cost and tokens while keeping seven-day requests', () => {
-    const html = render(
-      <VmDetailCard
-        vm={{ ...vm, lifetime_usage: { cost: 72.3, tokens: 950 } }}
-        onOpenChange={() => undefined}
-      />
+  it('shows account lifetime cost and tokens next to the seven-day window', () => {
+    const html = renderDrawer({
+      ...vm,
+      lifetime_usage: { cost: 72.3, tokens: 950 },
+    })
+    expect(html).toMatch(
+      /账号总计<\/td><td>[^<]*<\/td><td>950<\/td><td>\$72\.30</
     )
-    expect(html).toContain('全生命周期总消耗')
-    expect(html).toContain('$72.30')
-    expect(html).toContain('950 tok · 账号总计')
-    expect(html).toContain('7 天窗口请求')
+    expect(html).toContain('7 天额度窗口')
   })
 })

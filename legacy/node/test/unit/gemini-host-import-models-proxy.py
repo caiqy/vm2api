@@ -400,7 +400,8 @@ def test_b_oauth_clients_extraction_multi_fallback_and_read_account_forwarding()
     assert tried == ["cid-enterprise", "cid-consumer", "cid-cloud", "cid-geminicli"]
     assert res["token_doc"]["token"]["access_token"] == "ya29.matched-on-4th-client"
 
-    # 3. read_account passes oauth_clients for oauth_refresh_import, oauth, AND oauth-models
+    # Only the import and model helpers exchange tokens. Profile reads use the
+    # credential already written by agy, so they need no client secrets.
     for method in ("oauth_refresh_import", "oauth", "oauth-models"):
         captured = {}
 
@@ -414,7 +415,10 @@ def test_b_oauth_clients_extraction_multi_fallback_and_read_account_forwarding()
             patch.object(host_mod.subprocess, "run", side_effect=fake_subproc),
         ):
             host_mod.read_account(1000, PROXY, method, profile=Path("/tmp/p"))
-        assert captured["payload"]["oauth_clients"] == all_clients
+        if method == "oauth":
+            assert "oauth_clients" not in captured["payload"]
+        else:
+            assert captured["payload"]["oauth_clients"] == all_clients
         assert "KIN_GEMINI_OAUTH_ENTERPRISE_CLIENT_SECRET" not in captured["env"]
 
 
@@ -593,11 +597,15 @@ def test_c_direct_oauth_pull_models_and_accurate_error_status_codes():
 
             for expected_status, err_code, err_message in (
                 (401, "gemini_oauth_required", "Sign in to Gemini again to run this diagnostic."),
+                (401, "invalid_grant", "OAuth error: invalid_grant"),
                 (403, "gemini_location_unsupported", "unsupported region"),
                 (403, "gemini_account_ineligible", "account disabled"),
                 (429, "gemini_quota_exhausted", "quota exceeded"),
                 (504, "gemini_inference_timeout", "timed out"),
             ):
+                if err_code in ("invalid_grant", "gemini_account_ineligible"):
+                    agy = host_mod.invocation_module()
+                    assert agy._diagnostic_code(err_message) == err_code and agy._ERROR_MESSAGES[err_code]
                 failed_run = Mock()
                 failed_run.poll.return_value = {
                     "state": "failed",

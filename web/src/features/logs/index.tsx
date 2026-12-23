@@ -38,6 +38,7 @@ import {
   TooltipTrigger,
 } from '@/components/ui/tooltip'
 import { PageHeader } from '@/components/page-header'
+import { usePanelCapabilities } from '@/features/auth/capabilities'
 import { meQueryOptions } from '@/features/auth/queries'
 import { routingQueryOptions } from '@/features/settings/queries'
 import { ActiveSessionsList } from './active-sessions-list'
@@ -161,6 +162,10 @@ export function LogsPage() {
   const me = useQuery(meQueryOptions())
   const role = me.data?.role
   const isAdmin = role === 'admin' || role === 'super'
+  const { canExport } = usePanelCapabilities()
+  // 提交时读最新能力：弹窗打开后能力被撤销，已经拿到的提交函数也会被拦下。
+  const canExportRef = useRef(canExport)
+  canExportRef.current = canExport
   const user = me.data?.user ?? ''
 
   const filters = useMemo(() => searchToFilters(search), [search])
@@ -185,6 +190,9 @@ export function LogsPage() {
   if (isFullscreen && !fullscreenOpened) setFullscreenOpened(true)
   const fullscreenTriggerRef = useRef<HTMLButtonElement>(null)
   const [exportOpen, setExportOpen] = useState(false)
+  // 导出能力被撤销（`/me` 刷新后角色变了）时，已经打开的导出弹窗立即收起；
+  // 能力之后恢复也不会自己再弹出来。
+  if (exportOpen && !canExport) setExportOpen(false)
   const [exportOpened, setExportOpened] = useState(false)
   if (exportOpen && !exportOpened) setExportOpened(true)
   const [detail, setDetail] = useState<DetailState | null>(null)
@@ -400,6 +408,12 @@ export function LogsPage() {
   }, [])
 
   async function handleExport(opts: ExportOptions) {
+    // 弹窗打开后能力才被撤销时，提交也不能发出导出请求。
+    if (!canExportRef.current) {
+      setExportOpen(false)
+      toast.error('当前账号没有导出权限')
+      throw new Error('当前账号没有导出权限')
+    }
     try {
       const qs = exportQuery(opts, filters, muted)
       const res = await panelFetch(`/api/panel/request-logs/export?${qs}`)
@@ -466,7 +480,21 @@ export function LogsPage() {
           }}
         />
         {stats.isError && !stats.data ? (
-          <p className='text-sm text-destructive'>错误统计加载失败</p>
+          <div
+            role='alert'
+            data-slot='log-stats-error'
+            className='flex flex-wrap items-center gap-2 text-sm text-destructive'
+          >
+            <span>错误统计加载失败</span>
+            <Button
+              type='button'
+              size='sm'
+              variant='outline'
+              onClick={() => void stats.refetch()}
+            >
+              重试
+            </Button>
+          </div>
         ) : errorCollection ? (
           <ErrorCollectionPanel
             collection={errorCollection}
@@ -516,15 +544,17 @@ export function LogsPage() {
               </button>
             </CollapsibleTrigger>
             <div className='flex flex-wrap items-center gap-1'>
-              <Button
-                variant='outline'
-                size='sm'
-                className='h-8 gap-1.5 text-xs'
-                onClick={() => setExportOpen(true)}
-              >
-                <Download className='h-3.5 w-3.5' />
-                导出
-              </Button>
+              {canExport ? (
+                <Button
+                  variant='outline'
+                  size='sm'
+                  className='h-8 gap-1.5 text-xs'
+                  onClick={() => setExportOpen(true)}
+                >
+                  <Download className='h-3.5 w-3.5' />
+                  导出
+                </Button>
+              ) : null}
               <div className='hidden md:inline-flex'>
                 <ColumnVisibilityDropdown
                   hidden={hiddenColumns}
@@ -628,7 +658,7 @@ export function LogsPage() {
           <LogDetailDialog state={detail} onClose={() => setDetail(null)} />
         </Suspense>
       ) : null}
-      {exportOpened ? (
+      {exportOpened && canExport ? (
         <Suspense fallback={LAZY_FALLBACK}>
           <ExportDialog
             open={exportOpen}

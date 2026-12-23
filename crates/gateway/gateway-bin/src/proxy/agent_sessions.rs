@@ -3,10 +3,10 @@ use super::agent_sessions_billing::{
     build_agent_session_body_stream,
 };
 use super::{
-    GatewayHttpState, acquire_key_and_user_conc_or_429, authenticate_and_check_quota,
-    body_read_error_response, current_time_ms, extract_client_ip, extract_device_id,
-    is_model_allowed_by_key, localized_error_response, rendered_to_axum_response,
-    resolve_origin_pool_id, resolve_request_id, stamp_dataplane_response,
+    GatewayHttpState, IngressIdentity, acquire_key_and_user_conc_or_429,
+    authenticate_and_check_quota, body_read_error_response, current_time_ms, extract_client_ip,
+    extract_device_id, is_model_allowed_by_key, localized_error_response,
+    rendered_to_axum_response, resolve_origin_pool_id,
 };
 use crate::decompress::{DecompressError, decompress_request_body_if_encoded};
 use crate::handover::InflightGuard;
@@ -35,12 +35,12 @@ use tracing::warn;
 
 pub(super) async fn handle_agent_sessions_http(
     state: &GatewayHttpState,
-    req: Request,
+    mut req: Request,
     inflight: InflightGuard,
 ) -> Response {
-    let req_id = resolve_request_id(req.headers());
-    let resp = handle_agent_sessions_http_inner(state, req_id.clone(), req, inflight).await;
-    stamp_dataplane_response(resp, Some(WireProtocol::Anthropic), req_id.as_str()).await
+    let ingress = IngressIdentity::new(req.headers_mut());
+    let resp = handle_agent_sessions_http_inner(state, ingress.id.clone(), req, inflight).await;
+    ingress.finish(resp, WireProtocol::Anthropic).await
 }
 
 async fn handle_agent_sessions_http_inner(
@@ -67,7 +67,7 @@ async fn handle_agent_sessions_http_inner(
     let raw_bytes = match axum::body::to_bytes(body, body_limit).await {
         Ok(b) => b,
         Err(e) => {
-            return body_read_error_response(proto, e);
+            return body_read_error_response(proto, e, body_limit);
         }
     };
     let plain_bytes =
@@ -229,6 +229,10 @@ async fn handle_agent_sessions_http_inner(
         .map(str::to_owned);
 
     // Filter eligible CRAG v2 slots (respecting api_key.allowed_vms when set).
+    let overlay = dp
+        .fleet_store
+        .scope_overlay()
+        .and_then(|ext| ext.resolve(&api_key, &dp.engine.config_snapshot().raw));
     let eligible_crag_nodes: Vec<NodeKey> = dp
         .fleet_store
         .list_vms()
@@ -237,7 +241,11 @@ async fn handle_agent_sessions_http_inner(
             let is_crag = vm.dataplane.eq_ignore_ascii_case("crag")
                 || vm.crag_kernel_version.is_some()
                 || vm.kernel_socket.is_some();
-            if !is_crag {
+            if !is_crag
+                || overlay
+                    .as_ref()
+                    .is_some_and(|o| !o.nodes.contains(&vm.node_key))
+            {
                 return false;
             }
             if api_key.has_pool_binding() {
@@ -272,6 +280,40 @@ async fn handle_agent_sessions_http_inner(
     };
     let lower_sched_model = sched_model.to_ascii_lowercase();
     let allowed_models = api_key.effective_scheduler_allowed_models(sched_model.as_str());
+    let scope = ApiKeyScope {
+        api_key_id: api_key.id.clone(),
+        pool_binding_mode,
+        default_pool_id,
+        allowed_pool_ids,
+        allowed_models,
+        owner_id: sched_owner_id,
+        strict_tenant_only,
+        allowed_node_keys: eligible_crag_nodes,
+        ..Default::default()
+    };
+    let (origin_pool_id, scope) = if api_key.has_resource_scope() {
+        let routes = api_key.resource_routes(
+            &dp.engine.config_snapshot().raw,
+            parts
+                .headers
+                .get("x-vm2api-pool")
+                .and_then(|v| v.to_str().ok()),
+            Some(ModelFamily::Claude),
+            true,
+        );
+        let (origin, scope) = api_key.resource_scheduler_scope(routes, scope);
+        if origin.is_empty() {
+            return localized_error_response(
+                proto,
+                403,
+                "agent_sessions_forbidden",
+                "No authorized Claude account",
+            );
+        }
+        (origin, scope)
+    } else {
+        (origin_pool_id, scope)
+    };
     let parent_session_id = body_json
         .get("parent_session_id")
         .and_then(|v| v.as_str())
@@ -379,22 +421,13 @@ async fn handle_agent_sessions_http_inner(
             min_config_version: 0,
             origin_pool_id: origin_pool_id.clone(),
             jev_downgrade_pool_id: None,
-            api_key_scope: ApiKeyScope {
-                image_model_ids: None,
-                api_key_id: api_key.id.clone(),
-                pool_binding_mode,
-                default_pool_id: default_pool_id.clone(),
-                allowed_pool_ids: allowed_pool_ids.clone(),
-                allowed_models: allowed_models.clone(),
-                owner_id: sched_owner_id.clone(),
-                strict_tenant_only,
-                allowed_node_keys: eligible_crag_nodes.clone(),
-            },
+            api_key_scope: scope.clone(),
             model: sched_model.clone(),
             model_family: ModelFamily::Claude,
             protocol: CompactString::const_new("anthropic.agent_sessions"),
             machine_id: extract_device_id(&parts.headers, None),
             session_id: CompactString::from(kernel_session_id.as_str()),
+            raw_session_id: None,
             legacy_session_id: None,
             session_id_source: Some(CompactString::const_new("agent_sessions")),
             parent_session_id: parent_session_id.clone(),

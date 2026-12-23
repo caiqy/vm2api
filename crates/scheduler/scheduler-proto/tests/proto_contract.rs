@@ -226,6 +226,7 @@ fn acquire_response_has_no_fallback_candidates_field() {
         lease_id: CompactString::const_new("ls_1"),
         lease_ttl_ms: 120_000,
         selected_node: SelectedNodeInfo {
+            gemini_binding: None,
             codex_grant: Default::default(),
             node_key: CompactString::const_new("claude_vm:vm-01"),
             node_type: NodeType::ClaudeVm,
@@ -336,6 +337,7 @@ fn switch_heartbeat_commit_release_roundtrip() {
             protocol: CompactString::const_new("anthropic"),
             machine_id: None,
             session_id: CompactString::const_new("550e8400-e29b-41d4-a716-446655440000"),
+            raw_session_id: None,
             legacy_session_id: None,
             session_id_source: None,
             parent_session_id: None,

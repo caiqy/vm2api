@@ -884,6 +884,16 @@ impl FailoverRunner {
                         &default_vm
                     }
                 };
+                // Checked on what is actually sent, so neither an inbound format nor restored
+                // history can carry a file this key does not own.
+                let codex_file_owner = self
+                    .codex_file_registry()
+                    .resolve_owner(
+                        &crate::codex_uds::outbound_file_ids(&envelope.body),
+                        ctx.api_key.id.as_str(),
+                        false,
+                    )
+                    .await?;
                 let direct_ws_cancel = crate::codex_ws::CancelToken::new();
                 let resp = self
                     .codex_client()
@@ -891,6 +901,7 @@ impl FailoverRunner {
                         vm,
                         &mut envelope,
                         codex_response_owner,
+                        codex_file_owner.as_ref(),
                         false,
                         fb_timeout,
                         idle_timeout,
@@ -946,6 +957,7 @@ impl FailoverRunner {
                 let default_google_search = resolve_gemini_default_google_search(routing_raw);
                 let mut outbound = GeminiNativeBuilder::default()
                     .with_default_google_search(default_google_search)
+                    .with_routing_acp_overrides(routing_raw)
                     .fill(draft, slot_ctx)
                     .map_err(|e| {
                         GatewayError::Proto(gateway_proto::ProtoError::InvalidRequest(

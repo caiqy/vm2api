@@ -98,6 +98,35 @@ pub struct PreDispatchBodyContext<'a> {
     pub normalized_flat: Option<&'a NormalizedFlatRequest>,
 }
 
+/// Immutable input for both refusal checks and the gate. Policy snapshots, identity
+/// bans and cooldowns must still be read at each check, even within one request.
+pub(crate) struct PreparedReview {
+    inbound: JsValue,
+    headers: JsValue,
+}
+
+impl PreparedReview {
+    pub(crate) fn new(
+        protocol: &str,
+        model: &str,
+        headers: &BTreeMap<String, String>,
+        device_trusted: bool,
+        fallback_tail_text: &str,
+        body_ctx: Option<&PreDispatchBodyContext<'_>>,
+    ) -> Self {
+        Self {
+            inbound: build_review_body_for_protocol(
+                protocol,
+                model,
+                body_ctx.and_then(|c| c.inbound_json),
+                body_ctx.and_then(|c| c.normalized_flat),
+                fallback_tail_text,
+            ),
+            headers: headers_map_to_js(headers, device_trusted),
+        }
+    }
+}
+
 /// Input for inbound Claude client admission (`vm2-admission`).
 pub struct ClaudeAdmissionCheck<'a> {
     pub headers: &'a HeaderMap,
@@ -150,6 +179,26 @@ pub struct UpstreamRefusalRememberInput<'a> {
     pub stop_reason: Option<&'a str>,
     pub device_trusted: bool,
     pub is_auto_mode_classifier: bool,
+    /// Scope platform of the account that refused (`claude`, `gpt`, `google`, `api`).
+    pub platform: &'a str,
+}
+
+/// See [`vm2_review::refusal::is_low_signal_text`].
+pub(crate) fn is_low_signal_text(text: &str) -> bool {
+    vm2_review::refusal::is_low_signal_text(&vm2_jscompat::string::w(text))
+}
+
+/// See [`vm2_review::refusal::is_low_signal_request`]; `fallback_text` stands in for a missing body.
+pub(crate) fn is_low_signal_inbound(inbound: Option<&JsonValue>, fallback_text: &str) -> bool {
+    match inbound {
+        Some(body) => vm2_review::refusal::is_low_signal_request(Some(&to_js(body)), None),
+        None => is_low_signal_text(fallback_text),
+    }
+}
+
+/// Scope platform of a selected account.
+pub fn account_platform(account: Option<&JsonValue>) -> &'static str {
+    vm2_review::jev::scope::scope_platform_of(account.map(to_js).as_ref())
 }
 
 fn to_js(v: &JsonValue) -> JsValue {
@@ -780,7 +829,6 @@ pub struct Vm2RiskEngine {
     gate: Arc<Gate>,
     client: Arc<JevClient>,
     user_jev_docs: Arc<DashMap<String, Vec<u16>>>,
-    chunk_index: std::sync::OnceLock<Arc<ArcSwap<crate::minhash::ChunkGuardIndex>>>,
     builtins: Arc<JevBuiltins>,
     project_root: PathBuf,
     distill_raw: parking_lot::RwLock<Option<JsValue>>,
@@ -884,7 +932,6 @@ impl Vm2RiskEngine {
             gate,
             client,
             user_jev_docs,
-            chunk_index: std::sync::OnceLock::new(),
             builtins,
             project_root: project_root.to_path_buf(),
             distill_raw: parking_lot::RwLock::new(distill_raw),
@@ -928,6 +975,12 @@ impl Vm2RiskEngine {
 
     pub fn gate(&self) -> &Arc<Gate> {
         &self.gate
+    }
+
+    /// The judge client that reviews traffic; the panel's JEV key state (pauses, resume, health)
+    /// is this client's.
+    pub fn jev_client(&self) -> &Arc<JevClient> {
+        &self.client
     }
 
     pub fn distill_factory(&self) -> &DistillRules {
@@ -1162,7 +1215,9 @@ impl Vm2RiskEngine {
         let key_id = api_key_id
             .map(str::trim)
             .filter(|k| !k.is_empty() && *k != "__master__")?;
-        if raw_body.is_empty() {
+        // An empty table is a definitive miss under its mutex. Never hold that
+        // mutex while digesting a large body, or cache a miss across requests.
+        if raw_body.is_empty() || self.replay400.is_empty() {
             return None;
         }
         let digest = request_body_digest(raw_body);
@@ -1298,19 +1353,29 @@ impl Vm2RiskEngine {
         is_auto_mode_classifier: bool,
         body_ctx: Option<&PreDispatchBodyContext<'_>>,
     ) -> Option<Decision> {
-        let cfg = self.current_gate_config();
-        let inbound_js = build_review_body_for_protocol(
+        let review = PreparedReview::new(
             protocol,
             model,
-            body_ctx.and_then(|c| c.inbound_json),
-            body_ctx.and_then(|c| c.normalized_flat),
+            headers,
+            device_trusted,
             fallback_tail_text,
+            body_ctx,
         );
-        let headers_js = headers_map_to_js(headers, device_trusted);
+        self.check_prepared_refusal(request_id, is_auto_mode_classifier, &review)
+    }
+
+    pub(crate) fn check_prepared_refusal(
+        &self,
+        request_id: &str,
+        is_auto_mode_classifier: bool,
+        review: &PreparedReview,
+    ) -> Option<Decision> {
+        let cfg = self.current_gate_config();
+        tracing::debug!(target: "gateway_dispatch::risk_config_ready", %request_id);
         let view = RequestView {
-            inbound: &inbound_js,
+            inbound: &review.inbound,
             body: None,
-            headers: Some(&headers_js),
+            headers: Some(&review.headers),
         };
         let now_ms = self.store.now_ms();
         let enforce_mode = cfg.mode != vm2_review::jev::strike::PolicyMode::Off;
@@ -1367,52 +1432,9 @@ impl Vm2RiskEngine {
             ) {
                 return Some(vm2_gate::evaluate::decision_from_block(stored));
             }
-            if let Some(chunk_idx_arc) = self.chunk_index.get() {
-                let slices = crate::auto_backfill::extract_refusal_learning_slices(
-                    body_ctx.and_then(|c| c.inbound_json),
-                    body_ctx.and_then(|c| c.normalized_flat),
-                    fallback_tail_text,
-                );
-                let refs: Vec<&str> = slices.iter().map(|s| s.text.as_str()).collect();
-                if let Some(matched) = chunk_idx_arc.load().match_slices(&refs, now_ms) {
-                    let err = vm2_risk::copy::make_error(
-                        "policy_blocked",
-                        "refusal_guard",
-                        Some("当前提示词包含曾被拒答的攻击片段，请修改后再试。"),
-                        None,
-                        None,
-                        400,
-                        Some(request_id),
-                    );
-                    return Some(vm2_gate::evaluate::decision_from_block(
-                        vm2_risk::gate::GateBlock {
-                            shape: vm2_risk::gate::BlockShape::Stored,
-                            kind: "chunk".into(),
-                            via: "refusal-guard".into(),
-                            final_state: "refusal_guard".into(),
-                            error_message: Some(err.message()),
-                            error: Some(err),
-                            intercept: vm2_risk::copy::gate_verdict(
-                                false,
-                                "refusal",
-                                matched.match_kind,
-                                "",
-                            ),
-                            device_id: device_id.clone(),
-                            fingerprint: Some(matched.fingerprint),
-                            reason: Some("refusal_chunk".into()),
-                            ..Default::default()
-                        },
-                    ));
-                }
-            }
         }
 
         None
-    }
-
-    pub fn set_chunk_index(&self, chunk_index: Arc<ArcSwap<crate::minhash::ChunkGuardIndex>>) {
-        let _ = self.chunk_index.set(chunk_index);
     }
 
     /// Tier-1 `refusal_guard` block check returning `(http_status, code, message)`.
@@ -1443,53 +1465,18 @@ impl Vm2RiskEngine {
 
     /// Run `vm2-gate::Gate::run` (S0–S10, V8 regex step budget → 529 `policy_judge_busy`,
     /// `policy_device_cooldowns`, `RiskIndex` refusal fingerprints/MinHash, `JevClient`).
-    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn run_gate(
         &self,
         request_id: &str,
-        protocol: &str,
-        model: &str,
-        headers: &BTreeMap<String, String>,
-        device_trusted: bool,
-        fallback_tail_text: &str,
+        review: PreparedReview,
         is_auto_mode_classifier: bool,
-        trusted_pool: bool,
-        scope_matched: bool,
+        account: Option<&JsonValue>,
         body_ctx: Option<&PreDispatchBodyContext<'_>>,
-    ) -> (GateOutcome, Option<AccountReview>) {
-        // Strict Tier-1 priority: refusal_guard (device/session cooldown + stored refusal)
-        // must always precede Tier-2 hard rules inside Vm2RiskEngine::run_gate as well.
-        if !body_ctx.is_some_and(|c| c.panel_diagnostics) {
-            if let Some(decision) = self.check_tier1_refusal_guard_decision(
-                request_id,
-                protocol,
-                model,
-                headers,
-                device_trusted,
-                fallback_tail_text,
-                is_auto_mode_classifier,
-                body_ctx,
-            ) {
-                return (
-                    GateOutcome {
-                        decision,
-                        step_limit_tripped: false,
-                    },
-                    None,
-                );
-            }
-        }
+    ) -> GateOutcome {
         let cfg = self.current_gate_config();
-        let inbound_js = build_review_body_for_protocol(
-            protocol,
-            model,
-            body_ctx.and_then(|c| c.inbound_json),
-            body_ctx.and_then(|c| c.normalized_flat),
-            fallback_tail_text,
-        );
-        let user_doc = build_user_only_jev_document(&inbound_js, &cfg, body_ctx);
-        let mut req = GateRequest::new(inbound_js, request_id);
-        req.headers = Some(headers_map_to_js(headers, device_trusted));
+        let user_doc = build_user_only_jev_document(&review.inbound, &cfg, body_ctx);
+        let mut req = GateRequest::new(review.inbound, request_id);
+        req.headers = Some(review.headers);
         req.official = body_ctx.is_some_and(|c| c.official_client);
         req.classifier = if is_auto_mode_classifier {
             ClassifierPurpose::AutoModeClassifier
@@ -1497,8 +1484,8 @@ impl Vm2RiskEngine {
             ClassifierPurpose::None
         };
         req.zero_inject = body_ctx.is_some_and(|c| c.zero_inject);
-        req.trusted_pool = trusted_pool;
-        req.scope_matched = scope_matched;
+        // The caller already settled trust; the gate sees only accounts under review.
+        req.account = account.map(to_js);
         req.repo_present = true;
 
         if !request_id.is_empty() {
@@ -1510,17 +1497,7 @@ impl Vm2RiskEngine {
         };
 
         let req = Arc::new(req);
-        let outcome = self.gate.run(&cfg, &req).await;
-        // Only the gate knows whether earlier guards, trust or force already settled review.
-        let deferred = (outcome.decision.is_pass()
-            && vm2_review::jev::scope::jev_scope_configured(Some(&cfg.jev))
-            && outcome.decision.intercept == Decision::pass("scope-wait", &[]).intercept)
-            .then(|| AccountReview {
-                gate: self.gate.clone(),
-                cfg,
-                req,
-            });
-        (outcome, deferred)
+        self.gate.run(&cfg, &req).await
     }
 
     /// Extract `(http_status, code, message)` from a blocking `vm2-gate::Decision`.
@@ -1566,84 +1543,26 @@ impl Vm2RiskEngine {
     }
 }
 
-/// Resume a scoped decision with exactly the original policy snapshot and trusted request.
-pub struct AccountReview {
-    gate: Arc<Gate>,
-    cfg: Arc<GateConfig>,
-    req: Arc<GateRequest>,
-}
-
-pub struct AccountBlock {
-    pub status: u16,
-    pub code: CompactString,
-    pub message: String,
-    pub via: Option<String>,
-    pub final_state: Option<String>,
-    pub intercept: Option<String>,
-}
-
-pub enum AccountReviewOutcome {
-    Pass { intercept: Option<String> },
-    Block(AccountBlock),
-}
-
-impl AccountReview {
-    pub async fn evaluate(
-        &self,
-        vm_id: &str,
-        codex: bool,
-        plan: Option<&str>,
-    ) -> AccountReviewOutcome {
-        let account = to_js(&json!({
-            "id": vm_id,
-            "platform": if codex { "gpt" } else { "claude" },
-            "account_tier": plan,
-            "plan_type": plan,
-        }));
-        if !vm2_review::jev::scope::jev_account_in_scope(Some(&self.cfg.jev), Some(&account)) {
-            return AccountReviewOutcome::Pass {
-                intercept: Decision::pass("scope", &[])
-                    .intercept
-                    .as_deref()
-                    .map(vm2_jscompat::string::lossy),
-            };
-        }
-        let mut req = (*self.req).clone();
-        req.account = Some(account);
-        let outcome = self.gate.run(&self.cfg, &Arc::new(req)).await;
-        if !outcome.is_block() {
-            return AccountReviewOutcome::Pass {
-                intercept: outcome
-                    .decision
-                    .intercept
-                    .as_deref()
-                    .map(vm2_jscompat::string::lossy),
-            };
-        }
-        let decision = outcome.decision;
-        let (status, code, message) = Vm2RiskEngine::extract_block_parts(&decision);
-        AccountReviewOutcome::Block(AccountBlock {
-            status,
-            code,
-            message,
-            via: decision.via,
-            final_state: decision.final_state,
-            intercept: decision
-                .intercept
-                .as_deref()
-                .map(vm2_jscompat::string::lossy),
-        })
-    }
-
-    pub async fn blocked(
-        &self,
-        vm_id: &str,
-        codex: bool,
-        plan: Option<&str>,
-    ) -> Option<AccountBlock> {
-        match self.evaluate(vm_id, codex, plan).await {
-            AccountReviewOutcome::Pass { .. } => None,
-            AccountReviewOutcome::Block(block) => Some(block),
+/// Whether the selected account is in the configured account scope. The fused engine keeps the
+/// normalized config; without it the raw setting is normalized here.
+pub(crate) fn account_in_scope(
+    engine: Option<&Vm2RiskEngine>,
+    raw_jev: &JsonValue,
+    account: Option<&JsonValue>,
+) -> bool {
+    use vm2_review::jev::config::{JevConfig, normalize_jev_config};
+    let account = account.map(to_js);
+    let in_scope =
+        |jev: &JevConfig| vm2_review::jev::scope::jev_account_in_scope(Some(jev), account.as_ref());
+    match engine {
+        Some(engine) => in_scope(&engine.current_gate_config().jev),
+        None => {
+            let builtins = vm2_review::jev::builtins::JevBuiltins::fallback_graceful();
+            let raw = to_js(raw_jev);
+            in_scope(&JevConfig::from_normalized(&normalize_jev_config(
+                &builtins,
+                Some(&raw),
+            )))
         }
     }
 }
@@ -1652,6 +1571,54 @@ impl AccountReview {
 mod tests {
     use super::*;
     use vm2_review::distill::{DistillCtx, LEGACY_PROMPT_SCAN, detect_distill};
+
+    #[test]
+    fn prepared_review_preserves_trust_boundary_and_protocol_projection() {
+        let headers =
+            BTreeMap::from([("x-kin-device-id".to_owned(), "device-0123456789".to_owned())]);
+        for protocol in [
+            "anthropic.messages",
+            "openai.chat",
+            "openai.responses",
+            "gemini",
+        ] {
+            let body = json!({"model":"sample","messages":[{"role":"user","content":"原文"}]});
+            let ctx = PreDispatchBodyContext {
+                inbound_json: Some(&body),
+                raw_body: None,
+                method: "POST",
+                path: "/",
+                official_client: false,
+                zero_inject: false,
+                panel_diagnostics: false,
+                routing_raw: None,
+                normalized_flat: None,
+            };
+            for trusted in [false, true] {
+                let review =
+                    PreparedReview::new(protocol, "sample", &headers, trusted, "", Some(&ctx));
+                let view = RequestView {
+                    inbound: &review.inbound,
+                    body: None,
+                    headers: Some(&review.headers),
+                };
+                assert_eq!(
+                    view.device_id(),
+                    if trusted { "device-0123456789" } else { "" }
+                );
+                assert_eq!(
+                    from_js(view.body()),
+                    from_js(&build_review_body_for_protocol(
+                        protocol,
+                        "sample",
+                        Some(&body),
+                        None,
+                        ""
+                    ))
+                );
+            }
+        }
+    }
 
     fn factory_host_403_rules() -> (JsValue, DistillRules) {
         // Mirrors claudeify's host-mounted config/distill-rules.json (skip_official=false, status=403).
@@ -2022,7 +1989,9 @@ mod tests {
         let rid = "req-tool-only-fail-closed";
         user_docs.insert(rid.to_owned(), user_doc);
         let mut req = GateRequest::new(inbound_js, rid);
-        req.scope_matched = true;
+        req.account = Some(to_js(
+            &serde_json::json!({ "id": "slot-1", "platform": "anthropic" }),
+        ));
         req.repo_present = true;
 
         struct NoopRiskStore;

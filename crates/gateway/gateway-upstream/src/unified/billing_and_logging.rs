@@ -715,6 +715,7 @@ pub(super) async fn record_usage_and_billing_impl(
 }
 
 pub(super) struct PreCommitRawSseCancelCtx<'a> {
+    pub(super) auth_store: &'a Arc<dyn gateway_store::AuthStore>,
     pub(super) ctx: &'a UnifiedRequestContext,
     pub(super) parsed_inbound: &'a ParsedInbound,
     pub(super) facts: &'a gateway_ir::RoutingFacts,
@@ -775,7 +776,7 @@ impl FailoverRunner {
             session_id_for_log(cancel.effective_device_id),
             cancel.attempt_has_tools,
             Some(CancelledUsageBilling {
-                auth_store: self.auth_store(),
+                auth_store: cancel.auth_store,
                 price_catalog: self.price_catalog(),
                 inbound_json: cancel.parsed_inbound.raw_json(),
                 target_channel: cancel.target_channel,
@@ -788,8 +789,8 @@ impl FailoverRunner {
                 upstream_service_tier: telemetry.observed_service_tier.as_deref(),
             }),
         ) {
-            let _ = self
-                .auth_store()
+            let _ = cancel
+                .auth_store
                 .record_billing_delta_with_stage(delta, staged)
                 .await;
         }
@@ -965,9 +966,13 @@ impl FailoverRunner {
         device_id: Option<&CompactString>,
         started_at: Instant,
         sched_err: &scheduler_proto::ScheduleError,
+        // What the client actually receives when the gateway maps this rejection locally
+        // (e.g. the large-cold quota guard 429); the original explain stays in `error_details`.
+        client_error: Option<&CanonicalStreamError>,
     ) {
-        let status = sched_err.http_status_code();
-        let code_str = sched_err.code().as_str();
+        let status = client_error.map_or_else(|| sched_err.http_status_code(), |c| c.status);
+        let code_str = client_error.map_or_else(|| sched_err.code().as_str(), |c| c.code.as_str());
+        let message = client_error.map_or_else(|| sched_err.to_string(), |c| c.message.clone());
         let inbound_proto = ctx.endpoint_kind.wire_protocol();
         let (excluded_summary, details_json) = summarize_schedule_error(sched_err);
 
@@ -1025,7 +1030,7 @@ impl FailoverRunner {
             attempt_count: Some(0),
             final_state: Some("rejected".to_owned()),
             error_code: Some(code_str.to_owned()),
-            error_message: Some(sched_err.to_string()),
+            error_message: Some(message.clone()),
             error_details: details_json,
             session_id: session_id_for_log(facts.session_key.as_deref()),
             scheduler_session_id: session_id_for_log(session_id.map(|s| s.as_str())),
@@ -1038,13 +1043,15 @@ impl FailoverRunner {
         if log_cfg.is_debug() {
             let rendered_err = write_error_as(
                 inbound_proto,
-                &CanonicalStreamError {
-                    code: CompactString::const_new(code_str),
-                    message: sched_err.to_string(),
-                    status,
-                    retryable: status == 429 || status >= 500,
-                    is_context_length_exceeded: false,
-                },
+                &client_error
+                    .cloned()
+                    .unwrap_or_else(|| CanonicalStreamError {
+                        code: CompactString::from(code_str),
+                        message,
+                        status,
+                        retryable: status == 429 || status >= 500,
+                        is_context_length_exceeded: false,
+                    }),
             );
             let resp_cap = DebugResponseCapture::from_bytes(
                 rendered_err.status.as_u16(),
@@ -1295,7 +1302,7 @@ impl FailoverRunner {
         err_message: &str,
         rendered: &RenderedClientResponse,
         pre_dispatch_intercept: Option<&str>,
-        selected: Option<(&str, &str, i32, Option<&gateway_risk::AccountBlock>)>,
+        selected: Option<(&str, &str, i32, Option<&gateway_risk::BlockLabels>)>,
     ) {
         if log_cfg.is_off() {
             return;
@@ -1312,6 +1319,10 @@ impl FailoverRunner {
                     "refusal_guard"
                 };
                 ("refusal-guard", state, Some("refusal"))
+            }
+            "foreign_session_rejected" => ("foreign-session", "foreign_session_rejected", None),
+            "session_verification_unavailable" => {
+                ("foreign-session", "session_verification_unavailable", None)
             }
             "distill_blocked" => ("distill-detect", "distill_blocked", Some("refusal")),
             "rate_limit_exceeded" => ("traffic-guard", "rate_limit_exceeded", None),
@@ -1381,17 +1392,14 @@ impl FailoverRunner {
             user_agent,
             ..UsageLogRow::default()
         };
-        if let Some((vm_id, account_id, hops, block)) = selected {
+        if let Some((vm_id, account_id, hops, labels)) = selected {
             row.vm_id = Some(vm_id.to_owned());
             row.account_id = Some(account_id.to_owned());
             row.final_account_id = row.account_id.clone();
             row.attempt_count = Some(hops);
-            if let Some(block) = block {
-                row.via = block.via.clone().or(row.via);
-                row.final_state = block.final_state.clone().or(row.final_state);
-                if block.intercept.is_some() {
-                    row.intercept = block.intercept.clone();
-                }
+            if let Some((via, final_state)) = labels {
+                row.via = via.clone().or(row.via);
+                row.final_state = final_state.clone().or(row.final_state);
             }
         }
         let inbound_ref = if log_cfg.is_debug() || self.observability().is_some() {
@@ -1420,13 +1428,9 @@ impl FailoverRunner {
         error_code: Option<String>,
         err_text: String,
         stop_reason: Option<&'static str>,
-        is_auto_mode_classifier: bool,
         deadline: Instant,
         inflight_token: Option<Arc<dyn std::any::Any + Send + Sync>>,
     ) -> BoundedRefusalRecordOutcome {
-        if is_auto_mode_classifier {
-            return BoundedRefusalRecordOutcome::NotBlocked;
-        }
         let pre_dispatch = Arc::clone(self.pre_dispatch());
         let req_id_log = request_id.clone();
         let mut risk_task = tokio::spawn(async move {
@@ -1501,13 +1505,10 @@ impl FailoverRunner {
         error_message: String,
         stop_reason: Option<&'static str>,
         device_trusted: bool,
-        is_auto_mode_classifier: bool,
+        platform: &'static str,
         deadline: Instant,
         inflight_token: Option<Arc<dyn std::any::Any + Send + Sync>>,
     ) {
-        if is_auto_mode_classifier {
-            return;
-        }
         if !self.pre_dispatch().has_vm2_engine() {
             // Without `vm2_engine`, `remember_upstream_refusal_body` only performs synchronous
             // T+0 auto-backfill ingestion (`ArcSwap` + bounded `try_send(256)`), so execute
@@ -1523,7 +1524,8 @@ impl FailoverRunner {
                     error_message: error_message.as_str(),
                     stop_reason,
                     device_trusted,
-                    is_auto_mode_classifier,
+                    is_auto_mode_classifier: false,
+                    platform,
                 })
                 .await;
             return;
@@ -1541,7 +1543,8 @@ impl FailoverRunner {
                     error_message: error_message.as_str(),
                     stop_reason,
                     device_trusted,
-                    is_auto_mode_classifier,
+                    is_auto_mode_classifier: false,
+                    platform,
                 })
                 .await;
         });
@@ -1774,6 +1777,7 @@ impl FailoverRunner {
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn record_unified_usage_and_billing(
         &self,
+        auth_store: &Arc<dyn gateway_store::AuthStore>,
         ctx: &UnifiedRequestContext,
         inbound_json: Option<&Value>,
         req_model: &str,
@@ -1795,7 +1799,7 @@ impl FailoverRunner {
     ) {
         record_usage_and_billing_impl(
             Some(self.engine().as_ref()),
-            self.auth_store(),
+            auth_store,
             self.log_sink(),
             self.price_catalog(),
             self.observability(),

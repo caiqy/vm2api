@@ -1,17 +1,13 @@
 import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import type { OpenAIQuotaPolicy } from '@/types/panel-vm'
-import { Clock3, Gauge, Info, MessageSquare, ServerCog } from 'lucide-react'
+import { Clock3, Gauge, Info, MessageSquare } from 'lucide-react'
 import { isCodexVm } from '@/lib/vm-kind'
 import { Button } from '@/components/ui/button'
 import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
 import { vmsListQueryOptions } from '@/features/vm/queries'
-import {
-  CONC_STEPS,
-  RPM_STEPS,
-  withCurrent,
-} from '@/features/vm/scheduling-steps'
+import { RPM_STEPS, withCurrent } from '@/features/vm/scheduling-steps'
 import {
   PlatformAccountList,
   QuotaSummary,
@@ -27,7 +23,7 @@ import { ChipGroup, PaneSection, StepperSetting } from './scheduler-controls'
 import { SettingsDialog } from './settings-dialog'
 import { useSettingsDialog } from './use-settings-dialog'
 
-type DialogKind = 'gates' | 'concurrency' | 'rpm' | 'sessions' | 'details'
+type DialogKind = 'gates' | 'rpm' | 'sessions' | 'details'
 
 function OpenAIGates({
   policy,
@@ -102,38 +98,6 @@ function OpenAIGates({
   )
 }
 
-function OpenAICapacity({
-  policy,
-  onChange,
-}: {
-  policy: OpenAIQuotaPolicy
-  onChange: (patch: Partial<OpenAIQuotaPolicy>) => void
-}) {
-  return (
-    <div className='space-y-4'>
-      <StepperSetting
-        id='openai-concurrency'
-        label='同时请求数'
-        desc='每个账号的在飞请求数；OpenAI 的 0 不表示不限。'
-        value={policy.max_concurrency}
-        min={1}
-        max={256}
-        fallback={OPENAI_DEFAULTS.max_concurrency}
-        onChange={(max_concurrency) => onChange({ max_concurrency })}
-      />
-      <ChipGroup
-        label='OpenAI 并发常用值'
-        value={policy.max_concurrency}
-        options={withCurrent(
-          CONC_STEPS.filter(([value]) => value > 0),
-          policy.max_concurrency
-        )}
-        onChange={(max_concurrency) => onChange({ max_concurrency })}
-      />
-    </div>
-  )
-}
-
 function OpenAIRpm({
   policy,
   onChange,
@@ -176,7 +140,7 @@ function OpenAISessions({
       <StepperSetting
         id='openai-sessions'
         label='活跃对话窗口上限'
-        desc='每个账号的活跃对话窗口；0 = 不限，空闲 5 分钟后回收。'
+        desc='每个账号的会话占位上限，0 表示不限。'
         value={policy.max_sessions}
         min={0}
         max={256}
@@ -190,7 +154,7 @@ function OpenAISessions({
         onChange={(max_sessions) => onChange({ max_sessions })}
       />
       <p className='rounded-md border bg-muted/30 px-3 py-2 text-xs leading-5 text-muted-foreground'>
-        会话窗口的空闲回收固定为 5 分钟；主池调度策略可在上方「OpenAI
+        会话保留时长跟随「无绑定会话空闲优先窗口」。主池调度策略可在上方「OpenAI
         主池调度策略」独立配置。
       </p>
     </div>
@@ -236,8 +200,6 @@ export function OpenaiQuotaSection({
           ? { daily_session_limit: draft.daily_session_limit }
           : {}),
       })
-    } else if (dialog === 'concurrency') {
-      onChange({ max_concurrency: draft.max_concurrency })
     } else if (dialog === 'rpm') {
       onChange({ max_rpm: draft.max_rpm })
     } else {
@@ -250,13 +212,11 @@ export function OpenaiQuotaSection({
   const title =
     dialog === 'gates'
       ? '配额闸线'
-      : dialog === 'concurrency'
-        ? '同时请求数'
-        : dialog === 'rpm'
-          ? '请求速率'
-          : dialog === 'sessions'
-            ? '活跃对话窗口上限'
-            : '生效账号与本槽覆盖'
+      : dialog === 'rpm'
+        ? '请求速率'
+        : dialog === 'sessions'
+          ? '活跃对话窗口上限'
+          : '生效账号与本槽覆盖'
 
   return (
     <>
@@ -291,15 +251,6 @@ export function OpenaiQuotaSection({
             onClick={openDialog('gates')}
           />
           <QuotaSummary
-            icon={ServerCog}
-            title='同时请求数'
-            value={String(effective.max_concurrency)}
-            desc='每个账号的在飞请求数'
-            pending={pendingCards ? !!pendingCards.concurrency : pending}
-            disabled={saving}
-            onClick={openDialog('concurrency')}
-          />
-          <QuotaSummary
             icon={Gauge}
             title='请求速率'
             value={formatRpm(effective.max_rpm)}
@@ -314,7 +265,7 @@ export function OpenaiQuotaSection({
             value={
               effective.max_sessions ? String(effective.max_sessions) : '不限'
             }
-            desc='活跃对话窗口，5 分钟空闲回收'
+            desc='会话占位上限，空闲时长跟随调度设置'
             pending={pendingCards ? !!pendingCards.sessions : pending}
             disabled={saving}
             onClick={openDialog('sessions')}
@@ -346,14 +297,6 @@ export function OpenaiQuotaSection({
       >
         {dialog === 'gates' ? (
           <OpenAIGates
-            policy={draft}
-            onChange={(patch) =>
-              setDraft((current) => ({ ...current, ...patch }))
-            }
-          />
-        ) : null}
-        {dialog === 'concurrency' ? (
-          <OpenAICapacity
             policy={draft}
             onChange={(patch) =>
               setDraft((current) => ({ ...current, ...patch }))

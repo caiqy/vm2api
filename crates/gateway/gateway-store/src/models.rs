@@ -17,12 +17,28 @@ pub const UNOWNED_DENY_SENTINEL: &str = "__unowned_deny__";
 /// preventing `allowed_node_keys = []` from widening to "allow all nodes in pool".
 pub const NO_ELIGIBLE_NODE_SENTINEL: &str = "__no_eligible_node__";
 
+/// JS trim misses NEXT LINE and Rust trim misses BOM. Historical key owners can contain both.
+pub fn canonical_key_owner(owner: &str) -> &str {
+    owner.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+}
+
+pub fn is_reserved_key_owner(owner: &str) -> bool {
+    matches!(
+        canonical_key_owner(owner),
+        "" | PLATFORM_OWNER_SENTINEL | UNOWNED_DENY_SENTINEL | NO_ELIGIBLE_NODE_SENTINEL
+    )
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct WindowQuotaState {
     pub limit: Option<f64>,
     pub used: f64,
     pub window_start: Option<String>,
 }
+
+/// Image-only binding mode that routes over every image-capable pool of the live snapshot,
+/// built-in virtual pools included, instead of a fixed set of bound pools.
+pub const IMAGE_ALL_RESOURCES: &str = "all_resources";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -147,10 +163,17 @@ impl ApiKeyAuthRecord {
         match self.key_mode {
             KeyMode::Standard => self.image_billing.is_none(),
             KeyMode::ImageOnly => {
-                self.policy_str("pool_binding_mode") == Some("strict_pool")
-                    && self
+                let bound = match self.policy_str("pool_binding_mode") {
+                    Some("strict_pool") => self
                         .policy_str("default_pool_id")
-                        .is_some_and(|id| self.allowed_pool_ids.iter().any(|p| p.as_str() == id))
+                        .is_some_and(|id| self.allowed_pool_ids.iter().any(|p| p.as_str() == id)),
+                    Some(IMAGE_ALL_RESOURCES) => {
+                        self.policy_str("default_pool_id").is_none()
+                            && self.allowed_pool_ids.is_empty()
+                    }
+                    _ => false,
+                };
+                bound
                     && (1..=200).contains(&self.allowed_models.len())
                     && self.allowed_models.iter().all(|id| {
                         gateway_ir::resolve_image_model(id)
@@ -690,10 +713,15 @@ impl RpmCheckResult {
 pub struct ConcurrencyPermit {
     pub key_id: CompactString,
     pub slot_token: CompactString,
+    pub(crate) quota_hint_clear: bool,
     on_drop: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl ConcurrencyPermit {
+    pub fn quota_hint_clear(&self) -> bool {
+        self.quota_hint_clear
+    }
+
     pub fn new(
         key_id: impl Into<CompactString>,
         slot_token: impl Into<CompactString>,
@@ -702,6 +730,7 @@ impl ConcurrencyPermit {
         Self {
             key_id: key_id.into(),
             slot_token: slot_token.into(),
+            quota_hint_clear: false,
             on_drop,
         }
     }
@@ -825,13 +854,11 @@ pub const CAP_PROMPT_SPEC_V1: &str = "prompt_spec_v1";
 /// CRAG `caller_cwd` capability (legacy `"caller_cwd"` or V6 passthrough `"caller_cwd_env_passthrough_v1"`).
 pub const CAP_CALLER_CWD: &str = "caller_cwd";
 pub const CAP_CALLER_CWD_ENV_PASSTHROUGH_V1: &str = "caller_cwd_env_passthrough_v1";
-/// CRAG aligns `# Memory` (`system[3]`) to `caller_cwd` rather than legacy slot `effective_work_root`.
-pub const CAP_CALLER_CWD_MEMORY_ALIGN_V1: &str = "caller_cwd_memory_align_v1";
+pub use vm2_schedcfg::claude::{
+    CAP_CALLER_CWD_MEMORY_ALIGN_V1, CAP_CALLER_PATHS_VERBATIM_V1, CAP_REQUEST_CACHE_TTL_NONE,
+};
 /// CRAG `/internal/v1/messages/count_tokens` `prompt_spec` + `builtin_task_kind` system-assembly capability.
 pub const CAP_CRAG_COUNT_TOKENS_PROMPT_SPEC_V1: &str = "crag_count_tokens_prompt_spec_v1";
-/// CRAG accepts dispatch `cache_ttl: "none"` (zero synthetic breakpoints, caller markers only;
-/// dofastted/crag#119). Older kernels reject `"none"` with HTTP 400, so this gate is mandatory.
-pub const CAP_REQUEST_CACHE_TTL_NONE: &str = "request_cache_ttl_none";
 
 /// Which CRAG rolling-compat `body.crag_*` fields a Claude slot kernel accepts
 /// (Rust parity of Node `gateCragBody` in `src/lib/transport/go-worker-client.mjs`).
@@ -913,32 +940,46 @@ impl VmRuntimeRecord {
             || runtime.get(CAP_CRAG_COUNT_TOKENS_PROMPT_SPEC_V1) == Some(&true)
     }
 
-    /// True when this slot is a CRAG kernel advertising `request_cache_ttl_none` in its record
-    /// or live per-node `runtime_capabilities` (safe to send `cache_ttl: "none"`).
-    /// Non-CRAG slots always return `false`.
+    // A rolling install can be ahead of the running worker. Even an empty worker list
+    // produces explicit false entries for these gates. Only an absent report falls back.
+    fn crag_worker_supports(&self, runtime: &BTreeMap<String, bool>, cap: &str) -> bool {
+        if !self.dataplane.eq_ignore_ascii_case("crag") {
+            return false;
+        }
+        if runtime.is_empty() {
+            return self.has_kernel_capability(cap);
+        }
+        runtime.get(cap) == Some(&true)
+    }
+
+    /// Older CRAG workers reject `cache_ttl: "none"` with HTTP 400.
     pub fn supports_request_cache_ttl_none_with_runtime(
         &self,
         runtime: &BTreeMap<String, bool>,
     ) -> bool {
-        if !self.dataplane.eq_ignore_ascii_case("crag") {
-            return false;
-        }
-        self.has_kernel_capability(CAP_REQUEST_CACHE_TTL_NONE)
-            || runtime.get(CAP_REQUEST_CACHE_TTL_NONE) == Some(&true)
+        self.crag_worker_supports(runtime, CAP_REQUEST_CACHE_TTL_NONE)
     }
 
-    /// True when this CRAG slot advertises `caller_cwd_memory_align_v1` in its record or live
-    /// `runtime_capabilities`, meaning same-OS under-home requests already receive the caller's
+    /// True when same-OS under-home requests already receive the caller's
     /// exact `# Memory` path verbatim from CRAG and need no legacy memory reverse aliases.
     pub fn supports_caller_cwd_memory_align_with_runtime(
         &self,
         runtime: &BTreeMap<String, bool>,
     ) -> bool {
-        if !self.dataplane.eq_ignore_ascii_case("crag") {
-            return false;
-        }
-        self.has_kernel_capability(CAP_CALLER_CWD_MEMORY_ALIGN_V1)
-            || runtime.get(CAP_CALLER_CWD_MEMORY_ALIGN_V1) == Some(&true)
+        self.crag_worker_supports(runtime, CAP_CALLER_CWD_MEMORY_ALIGN_V1)
+    }
+
+    /// True only when the running CRAG worker itself reported `caller_paths_verbatim_v1` in its
+    /// live health (vm2api#4806). Unlike [`Self::crag_worker_supports`] there is no fallback to the
+    /// installed `kernel_capabilities`: an install can be ahead of the worker (#4718), and an old
+    /// worker still re-roots a cross-OS cwd itself, so an unknown worker is treated as old.
+    /// `runtime` must be the worker's fresh report (`NodeMutable::fresh_worker_capabilities`).
+    pub fn supports_caller_paths_verbatim_with_runtime(
+        &self,
+        runtime: &BTreeMap<String, bool>,
+    ) -> bool {
+        self.dataplane.eq_ignore_ascii_case("crag")
+            && runtime.get(CAP_CALLER_PATHS_VERBATIM_V1) == Some(&true)
     }
     /// Returns true when `model` is currently denied by `model_denied_until` or cooling/denied
     /// in `model_states` at `now_ms`.
@@ -1309,6 +1350,9 @@ pub struct DrainStats {
     pub attempts_flushed: usize,
     pub debug_flushed: usize,
     pub errors: usize,
+    /// Queued and in-flight log entries (including merges) still unconfirmed at timeout.
+    #[serde(default)]
+    pub unconfirmed: usize,
     pub timed_out: bool,
 }
 

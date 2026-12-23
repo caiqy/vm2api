@@ -26,6 +26,7 @@ import { Route as AuthenticatedImportRouteImport } from './routes/_authenticated
 import { Route as AuthenticatedKeysRouteImport } from './routes/_authenticated/keys'
 import { Route as AuthenticatedLifecyclesRouteImport } from './routes/_authenticated/lifecycles'
 import { Route as AuthenticatedLogsRouteImport } from './routes/_authenticated/logs'
+import { Route as AuthenticatedMachinesRouteImport } from './routes/_authenticated/machines'
 import { Route as AuthenticatedModelsRouteImport } from './routes/_authenticated/models'
 import { Route as AuthenticatedOverviewRouteImport } from './routes/_authenticated/overview'
 import { Route as AuthenticatedPluginsRouteImport } from './routes/_authenticated/plugins'
@@ -42,7 +43,6 @@ import { Route as AuthenticatedSettingsIndexRouteImport } from './routes/_authen
 import { Route as AuthenticatedSettingsTabRouteImport } from './routes/_authenticated/settings/$tab'
 import { Route as AuthenticatedVmIndexRouteImport } from './routes/_authenticated/vm/index'
 import { Route as AuthenticatedVmIdRouteImport } from './routes/_authenticated/vm/$id'
-import { Route as AuthenticatedVmGeminiIdRouteRouteImport } from './routes/_authenticated/vm/gemini/$id/route'
 
 const AuthenticatedRouteRoute = AuthenticatedRouteRouteImport.update({
   id: '/_authenticated',
@@ -129,6 +129,11 @@ const AuthenticatedLogsRoute = AuthenticatedLogsRouteImport.update({
   path: '/logs',
   getParentRoute: () => AuthenticatedRouteRoute,
 } as any)
+const AuthenticatedMachinesRoute = AuthenticatedMachinesRouteImport.update({
+  id: '/machines',
+  path: '/machines',
+  getParentRoute: () => AuthenticatedRouteRoute,
+} as any)
 const AuthenticatedModelsRoute = AuthenticatedModelsRouteImport.update({
   id: '/models',
   path: '/models',
@@ -212,12 +217,6 @@ const AuthenticatedVmIdRoute = AuthenticatedVmIdRouteImport.update({
   path: '/vm/$id',
   getParentRoute: () => AuthenticatedRouteRoute,
 } as any)
-const AuthenticatedVmGeminiIdRouteRoute =
-  AuthenticatedVmGeminiIdRouteRouteImport.update({
-    id: '/vm/gemini/$id',
-    path: '/vm/gemini/$id',
-    getParentRoute: () => AuthenticatedRouteRoute,
-  } as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof AuthenticatedIndexRoute
@@ -236,6 +235,7 @@ export interface FileRoutesByFullPath {
   '/keys': typeof AuthenticatedKeysRoute
   '/lifecycles': typeof AuthenticatedLifecyclesRoute
   '/logs': typeof AuthenticatedLogsRoute
+  '/machines': typeof AuthenticatedMachinesRoute
   '/models': typeof AuthenticatedModelsRoute
   '/overview': typeof AuthenticatedOverviewRoute
   '/plugins': typeof AuthenticatedPluginsRoute
@@ -252,7 +252,6 @@ export interface FileRoutesByFullPath {
   '/pools/': typeof AuthenticatedPoolsIndexRoute
   '/settings/': typeof AuthenticatedSettingsIndexRoute
   '/vm/': typeof AuthenticatedVmIndexRoute
-  '/vm/gemini/$id': typeof AuthenticatedVmGeminiIdRouteRoute
 }
 export interface FileRoutesByTo {
   '/crag-preview': typeof CragPreviewRoute
@@ -270,6 +269,7 @@ export interface FileRoutesByTo {
   '/keys': typeof AuthenticatedKeysRoute
   '/lifecycles': typeof AuthenticatedLifecyclesRoute
   '/logs': typeof AuthenticatedLogsRoute
+  '/machines': typeof AuthenticatedMachinesRoute
   '/models': typeof AuthenticatedModelsRoute
   '/overview': typeof AuthenticatedOverviewRoute
   '/plugins': typeof AuthenticatedPluginsRoute
@@ -287,7 +287,6 @@ export interface FileRoutesByTo {
   '/pools': typeof AuthenticatedPoolsIndexRoute
   '/settings': typeof AuthenticatedSettingsIndexRoute
   '/vm': typeof AuthenticatedVmIndexRoute
-  '/vm/gemini/$id': typeof AuthenticatedVmGeminiIdRouteRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
@@ -307,6 +306,7 @@ export interface FileRoutesById {
   '/_authenticated/keys': typeof AuthenticatedKeysRoute
   '/_authenticated/lifecycles': typeof AuthenticatedLifecyclesRoute
   '/_authenticated/logs': typeof AuthenticatedLogsRoute
+  '/_authenticated/machines': typeof AuthenticatedMachinesRoute
   '/_authenticated/models': typeof AuthenticatedModelsRoute
   '/_authenticated/overview': typeof AuthenticatedOverviewRoute
   '/_authenticated/plugins': typeof AuthenticatedPluginsRoute
@@ -324,7 +324,6 @@ export interface FileRoutesById {
   '/_authenticated/pools/': typeof AuthenticatedPoolsIndexRoute
   '/_authenticated/settings/': typeof AuthenticatedSettingsIndexRoute
   '/_authenticated/vm/': typeof AuthenticatedVmIndexRoute
-  '/_authenticated/vm/gemini/$id': typeof AuthenticatedVmGeminiIdRouteRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
@@ -345,6 +344,7 @@ export interface FileRouteTypes {
     | '/keys'
     | '/lifecycles'
     | '/logs'
+    | '/machines'
     | '/models'
     | '/overview'
     | '/plugins'
@@ -361,7 +361,6 @@ export interface FileRouteTypes {
     | '/pools/'
     | '/settings/'
     | '/vm/'
-    | '/vm/gemini/$id'
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/crag-preview'
@@ -379,6 +378,7 @@ export interface FileRouteTypes {
     | '/keys'
     | '/lifecycles'
     | '/logs'
+    | '/machines'
     | '/models'
     | '/overview'
     | '/plugins'
@@ -396,7 +396,6 @@ export interface FileRouteTypes {
     | '/pools'
     | '/settings'
     | '/vm'
-    | '/vm/gemini/$id'
   id:
     | '__root__'
     | '/_authenticated'
@@ -415,6 +414,7 @@ export interface FileRouteTypes {
     | '/_authenticated/keys'
     | '/_authenticated/lifecycles'
     | '/_authenticated/logs'
+    | '/_authenticated/machines'
     | '/_authenticated/models'
     | '/_authenticated/overview'
     | '/_authenticated/plugins'
@@ -432,7 +432,6 @@ export interface FileRouteTypes {
     | '/_authenticated/pools/'
     | '/_authenticated/settings/'
     | '/_authenticated/vm/'
-    | '/_authenticated/vm/gemini/$id'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
@@ -564,6 +563,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthenticatedLogsRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
+    '/_authenticated/machines': {
+      id: '/_authenticated/machines'
+      path: '/machines'
+      fullPath: '/machines'
+      preLoaderRoute: typeof AuthenticatedMachinesRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
     '/_authenticated/models': {
       id: '/_authenticated/models'
       path: '/models'
@@ -676,13 +682,6 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthenticatedVmIdRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
-    '/_authenticated/vm/gemini/$id': {
-      id: '/_authenticated/vm/gemini/$id'
-      path: '/vm/gemini/$id'
-      fullPath: '/vm/gemini/$id'
-      preLoaderRoute: typeof AuthenticatedVmGeminiIdRouteRouteImport
-      parentRoute: typeof AuthenticatedRouteRoute
-    }
   }
 }
 
@@ -698,6 +697,7 @@ interface AuthenticatedRouteRouteChildren {
   AuthenticatedKeysRoute: typeof AuthenticatedKeysRoute
   AuthenticatedLifecyclesRoute: typeof AuthenticatedLifecyclesRoute
   AuthenticatedLogsRoute: typeof AuthenticatedLogsRoute
+  AuthenticatedMachinesRoute: typeof AuthenticatedMachinesRoute
   AuthenticatedModelsRoute: typeof AuthenticatedModelsRoute
   AuthenticatedOverviewRoute: typeof AuthenticatedOverviewRoute
   AuthenticatedPluginsRoute: typeof AuthenticatedPluginsRoute
@@ -715,7 +715,6 @@ interface AuthenticatedRouteRouteChildren {
   AuthenticatedPoolsIndexRoute: typeof AuthenticatedPoolsIndexRoute
   AuthenticatedSettingsIndexRoute: typeof AuthenticatedSettingsIndexRoute
   AuthenticatedVmIndexRoute: typeof AuthenticatedVmIndexRoute
-  AuthenticatedVmGeminiIdRouteRoute: typeof AuthenticatedVmGeminiIdRouteRoute
 }
 
 const AuthenticatedRouteRouteChildren: AuthenticatedRouteRouteChildren = {
@@ -730,6 +729,7 @@ const AuthenticatedRouteRouteChildren: AuthenticatedRouteRouteChildren = {
   AuthenticatedKeysRoute: AuthenticatedKeysRoute,
   AuthenticatedLifecyclesRoute: AuthenticatedLifecyclesRoute,
   AuthenticatedLogsRoute: AuthenticatedLogsRoute,
+  AuthenticatedMachinesRoute: AuthenticatedMachinesRoute,
   AuthenticatedModelsRoute: AuthenticatedModelsRoute,
   AuthenticatedOverviewRoute: AuthenticatedOverviewRoute,
   AuthenticatedPluginsRoute: AuthenticatedPluginsRoute,
@@ -747,7 +747,6 @@ const AuthenticatedRouteRouteChildren: AuthenticatedRouteRouteChildren = {
   AuthenticatedPoolsIndexRoute: AuthenticatedPoolsIndexRoute,
   AuthenticatedSettingsIndexRoute: AuthenticatedSettingsIndexRoute,
   AuthenticatedVmIndexRoute: AuthenticatedVmIndexRoute,
-  AuthenticatedVmGeminiIdRouteRoute: AuthenticatedVmGeminiIdRouteRoute,
 }
 
 const AuthenticatedRouteRouteWithChildren =

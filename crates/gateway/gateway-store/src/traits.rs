@@ -14,8 +14,50 @@ use std::time::Duration;
 
 #[async_trait]
 pub trait AuthStore: Send + Sync {
+    /// Only successful, locally started Claude conversations establish trust.
+    async fn claude_session_known(&self, _digest: &str, _days: i32) -> Result<bool, StoreError> {
+        Err(StoreError::NotImplemented("Claude session trust"))
+    }
+
+    async fn confirm_claude_session(&self, _digest: &str, _days: i32) -> Result<(), StoreError> {
+        Err(StoreError::NotImplemented("Claude session trust"))
+    }
+
+    /// A request-scoped billing handle. None means the last unit is already held or used.
+    /// Implementations without a durable arbiter must not grant a capped request.
+    async fn reserve_request_quota(
+        &self,
+        _key_id: &str,
+        _request_id: &str,
+    ) -> Result<Option<Arc<dyn AuthStore>>, StoreError> {
+        Err(StoreError::NotImplemented("request quota reservations"))
+    }
+
     fn image_billing_pool(&self) -> Option<&crate::PgPool> {
         None
+    }
+
+    /// A clear Redis hint can save a read, never the durable reservation.
+    async fn reserve_after_admission(
+        &self,
+        key_id: &str,
+        request_id: &str,
+        _hint_clear: bool,
+    ) -> Result<Option<Arc<dyn AuthStore>>, StoreError> {
+        self.reserve_request_quota(key_id, request_id).await
+    }
+
+    /// Only a returned permit replaces the ordinary concurrency step.
+    async fn admit_ingress(
+        &self,
+        key: &ApiKeyAuthRecord,
+        now_ms: u64,
+        _request_id: &str,
+    ) -> Result<(RpmCheckResult, Option<ConcurrencyPermit>), StoreError> {
+        let rpm = self
+            .check_and_incr_rpm(&key.id, key.effective_rpm(), now_ms)
+            .await?;
+        Ok((rpm, None))
     }
 
     async fn authenticate_api_key(
@@ -170,7 +212,31 @@ pub trait AuthStore: Send + Sync {
     }
 }
 
+/// Resolve from a live snapshot; a missing overlay preserves normal authorization.
+pub trait KeyScopeOverlay: Send + Sync {
+    fn resolve(
+        &self,
+        _key: &ApiKeyAuthRecord,
+        _snapshot: &scheduler_proto::ConfigSnapshot,
+    ) -> Option<crate::resource_scope::ScopeOverride> {
+        None
+    }
+    fn delegate_to_node(&self, _family: scheduler_proto::ModelFamily) -> bool {
+        false
+    }
+}
+
 pub trait FleetSnapshotStore: Send + Sync {
+    fn scope_overlay(&self) -> Option<&dyn KeyScopeOverlay> {
+        None
+    }
+    fn key_scope(
+        &self,
+        key: &ApiKeyAuthRecord,
+        snapshot: &scheduler_proto::ConfigSnapshot,
+    ) -> Option<crate::resource_scope::ScopeOverride> {
+        self.scope_overlay()?.resolve(key, snapshot)
+    }
     fn routing(&self) -> Arc<RoutingSnapshot>;
     /// Authoritative path to the live `routing.json` watched by this store (SSOT).
     fn routing_file_path(&self) -> Option<std::path::PathBuf> {
@@ -191,6 +257,12 @@ pub trait FleetSnapshotStore: Send + Sync {
         Vec::new()
     }
     fn read_token_cached(&self, path: &Path) -> Result<Arc<str>, StoreError>;
+    /// Identity and plan of the account behind a node, as the panel's risk scope shows it
+    /// (`id`, `account_id`, `email`, `name`, `platform`, plan). `None` before the first topology
+    /// sync and for nodes without a slot.
+    fn scope_account(&self, _node_key: &str) -> Option<Arc<serde_json::Value>> {
+        None
+    }
 }
 
 #[async_trait]
@@ -272,6 +344,10 @@ pub trait RiskDataStore: Send + Sync {
         _now_ms: u64,
     ) -> Result<bool, StoreError> {
         Ok(false)
+    }
+
+    async fn trip_chunk_guard(&self, _turn_sha256: &str) -> Result<(), StoreError> {
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]

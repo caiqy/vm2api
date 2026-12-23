@@ -11,8 +11,22 @@ const TIER_KEYS: [&str; 3] = ["default", "pro", "max"];
 fn tier_default(key: &str) -> (f64, f64, f64, f64) {
     // (max_concurrency, limit_5h, limit_7d, warn_ratio)
     match key {
-        "max" => (4.0, 0.95, 0.95, 0.85),
-        _ => (2.0, 0.85, 0.8, 0.75),
+        "max" => (
+            vm2_core::routing::capacity::STANDARD["anthropic_max"]["max_concurrency"]
+                .as_f64()
+                .expect("standard concurrency"),
+            0.95,
+            0.95,
+            0.85,
+        ),
+        _ => (
+            vm2_core::routing::capacity::STANDARD["anthropic_pro"]["max_concurrency"]
+                .as_f64()
+                .expect("standard concurrency"),
+            0.85,
+            0.8,
+            0.75,
+        ),
     }
 }
 
@@ -221,18 +235,23 @@ pub fn merge_daily_session_gate(prev: Js<'_>, patch: Js<'_>) -> Value {
     let Some(p) = plain_object(patch) else {
         return base;
     };
-    let mut limits = base["tier_limits"].as_object().cloned().unwrap_or_default();
-    if let Some(tl) = plain_object(p.get("tier_limits")) {
-        for tier in super::validate::DAILY_TIERS {
-            if tl.contains_key(tier) {
-                let n = match int_of(tl.get(tier)) {
-                    Some(n) if (0.0..=100_000.0).contains(&n) => n,
-                    _ => 0.0,
-                };
-                set(&mut limits, tier, num(n));
+    let merge_tiers = |field: &str| {
+        let mut limits = base[field].as_object().cloned().unwrap_or_default();
+        if let Some(tl) = plain_object(p.get(field)) {
+            for tier in super::validate::DAILY_TIERS {
+                if tl.contains_key(tier) {
+                    let n = match int_of(tl.get(tier)) {
+                        Some(n) if (0.0..=100_000.0).contains(&n) => n,
+                        _ => 0.0,
+                    };
+                    set(&mut limits, tier, num(n));
+                }
             }
         }
-    }
+        limits
+    };
+    let limits = merge_tiers("tier_limits");
+    let hourly = merge_tiers("hourly_tier_limits");
     let enabled = if p.contains_key("enabled") {
         is_true(p.get("enabled"))
     } else {
@@ -248,7 +267,12 @@ pub fn merge_daily_session_gate(prev: Js<'_>, patch: Js<'_>) -> Value {
     } else {
         to_js_string(base.get("reset_timezone"))
     };
-    json!({ "enabled": enabled, "reset_timezone": tz, "tier_limits": limits })
+    json!({
+        "enabled": enabled,
+        "reset_timezone": tz,
+        "tier_limits": limits,
+        "hourly_tier_limits": hourly,
+    })
 }
 
 // ------------------------------------------------------------------------------ captcha solver

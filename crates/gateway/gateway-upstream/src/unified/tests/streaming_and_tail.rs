@@ -6,6 +6,80 @@ use super::support::{
     make_qa_endpoint, spawn_qa_mock_server, sse_tail_before_tool_use_events,
 };
 
+#[test]
+fn ingress_keepalive_reuses_the_same_parsed_request() {
+    for (body, stream) in [
+        (r#"{"model":"gpt-4o","messages":[],"stream":true}"#, true),
+        (r#"{"model":"gpt-4o","messages":[],"stream":false}"#, false),
+    ] {
+        let ctx = UnifiedRequestContext {
+            request_id: "parse-once".into(),
+            method: "POST".into(),
+            path: "/v1/chat/completions".into(),
+            endpoint_kind: InboundEndpointKind::OpenAiChatCompletions,
+            headers: HeaderMap::new(),
+            raw_body: Bytes::copy_from_slice(body.as_bytes()),
+            api_key: ApiKeyAuthRecord::default(),
+            client_ip: None,
+            device_id: None,
+            enabled_platforms: EnabledTargetPlatforms::all(),
+        };
+        let mut ingress = UnifiedIngress::from(ctx);
+        let routing = serde_json::json!({});
+        assert_eq!(ingress.keepalive(&routing, false).is_some(), stream);
+        let dom = ingress.raw_json().expect("valid JSON");
+        let (_, parsed) = ingress.into_parts();
+        let parsed = parsed.unwrap();
+        assert_eq!(parsed.facts.stream, stream);
+        assert!(Arc::ptr_eq(&dom, &parsed.raw_json_arc().unwrap()));
+    }
+}
+
+#[test]
+fn ingress_deadline_uses_full_body_and_keeps_wire_errors() {
+    let config = FailoverConfig::default();
+    let routing = json!({});
+    let make = |raw_body: Bytes| UnifiedRequestContext {
+        request_id: "adaptive-ingress".into(),
+        method: "POST".into(),
+        path: "/v1/messages".into(),
+        endpoint_kind: InboundEndpointKind::AnthropicMessages,
+        headers: HeaderMap::new(),
+        raw_body,
+        api_key: ApiKeyAuthRecord::default(),
+        client_ip: None,
+        device_id: None,
+        enabled_platforms: EnabledTargetPlatforms::all(),
+    };
+    let large = Bytes::from(
+        serde_json::to_vec(&json!({
+            "model":"claude-sonnet-4-6", "stream":true, "max_tokens":16,
+            "messages":[{"role":"user","content":"界".repeat(200_000)}]
+        }))
+        .unwrap(),
+    );
+    let expected = keepalive_pre_commit_deadline_ms(&config, &routing, true, &large);
+    let mut ingress = UnifiedIngress::from(make(large));
+    assert!(ingress.keepalive(&routing, false).is_some());
+    assert_eq!(ingress.keepalive_deadline_ms(&config, &routing), expected);
+    let body = ingress.raw_json().unwrap();
+    assert_eq!(
+        body["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .chars()
+            .count(),
+        200_000
+    );
+    assert!(Arc::ptr_eq(
+        &body,
+        &ingress.into_parts().1.unwrap().raw_json_arc().unwrap()
+    ));
+    let mut bad = UnifiedIngress::from(make(Bytes::from_static(b"{")));
+    assert!(bad.keepalive(&routing, false).is_none());
+    assert!(bad.into_parts().1.is_err());
+}
+
 pub(super) async fn responses_hosted_tools_commit_on_progress_before_any_flat_output() {
     // One frame, then EOF. Reading again would fail as a truncated stream.
     for frame in [
@@ -636,6 +710,27 @@ pub(super) fn prompt_lock_config1_config2_forbids_passthrough_and_honors_per_vm_
 
 pub(super) async fn unified_subagent_parent_session_nonstreaming_compaction_advisor_and_raw_sse_iterations()
  {
+    let cc_parent = |headers: &HeaderMap, body: &Value| {
+        extract_inbound_parent_session_id(headers, body, WireProtocol::Anthropic, "")
+    };
+    let codex_parent = |headers: &HeaderMap, body: &Value| {
+        extract_inbound_parent_session_id(headers, body, WireProtocol::OpenAiResponses, "")
+    };
+    let mut invalid = HeaderMap::new();
+    invalid.insert(
+        "x-claude-code-parent-session-id",
+        HeaderValue::from_static("00000000-0000-0000-0000-000000000000"),
+    );
+    let own = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    let parent = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    let nested = json!({"root_session_id":own,"metadata":{"user_id":{"parent_session_id":parent}}});
+    assert_eq!(
+        extract_inbound_parent_session_id(&invalid, &nested, WireProtocol::Anthropic, own)
+            .as_deref(),
+        Some(parent)
+    );
+    assert!(codex_parent(&invalid, &nested).is_none());
+    assert!(cc_parent(&invalid, &json!({"parent_thread_id":"fake-parent"})).is_none());
     // 1. Subagent `parent_session_id` extraction from header and JSON body fallback.
     let mut hdrs = HeaderMap::new();
     hdrs.insert(
@@ -643,16 +738,102 @@ pub(super) async fn unified_subagent_parent_session_nonstreaming_compaction_advi
         HeaderValue::from_static("11111111-1111-4111-8111-111111111111"),
     );
     assert_eq!(
-        extract_inbound_parent_session_id(&hdrs, &json!({})).as_deref(),
+        cc_parent(&hdrs, &json!({})).as_deref(),
         Some("11111111-1111-4111-8111-111111111111")
     );
     assert_eq!(
-        extract_inbound_parent_session_id(
+        cc_parent(
             &HeaderMap::new(),
             &json!({"metadata": {"parent_session_id": "22222222-2222-4222-8222-222222222222"}}),
         )
         .as_deref(),
         Some("22222222-2222-4222-8222-222222222222")
+    );
+    // CC Desktop 3P JSON object & stringified `metadata.user_id` parent/root fields
+    assert_eq!(
+        cc_parent(
+            &HeaderMap::new(),
+            &json!({
+                "metadata": {
+                    "user_id": {
+                        "session_id": "child-1",
+                        "parent_session_id": "33333333-3333-4333-8333-333333333333"
+                    }
+                }
+            }),
+        )
+        .as_deref(),
+        Some("33333333-3333-4333-8333-333333333333")
+    );
+    assert_eq!(
+        cc_parent(
+            &HeaderMap::new(),
+            &json!({
+                "metadata": {
+                    "user_id": "{\"session_id\":\"child-2\",\"root_session_id\":\"44444444-4444-4444-8444-444444444444\"}"
+                }
+            }),
+        )
+        .as_deref(),
+        Some("44444444-4444-4444-8444-444444444444")
+    );
+    // Codex parent thread header and body/client_metadata fields
+    let mut codex_hdrs = HeaderMap::new();
+    codex_hdrs.insert(
+        "x-codex-parent-thread-id",
+        HeaderValue::from_static("thread-parent-1"),
+    );
+    assert_eq!(
+        codex_parent(&codex_hdrs, &json!({})).as_deref(),
+        Some("thread-parent-1")
+    );
+    assert_eq!(
+        codex_parent(
+            &HeaderMap::new(),
+            &json!({"client_metadata": {"x-codex-parent-thread-id": "thread-parent-2"}}),
+        )
+        .as_deref(),
+        Some("thread-parent-2")
+    );
+    assert_eq!(
+        codex_parent(
+            &HeaderMap::new(),
+            &json!({"parent_thread_id": "thread-parent-3"}),
+        )
+        .as_deref(),
+        Some("thread-parent-3")
+    );
+    // Explicit parent_session_id must win over child session_id even when cc_is_subagent=true.
+    let sub_body = json!({
+        "model": "claude-sonnet-4-6",
+        "system": "x-anthropic-billing-header: cc_version=2.1.345.abc; cc_entrypoint=local-agent; cc_is_subagent=true;",
+        "metadata": {
+            "user_id": {
+                "device_id": "1111111111111111111111111111111111111111111111111111111111111111",
+                "account_uuid": "",
+                "session_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                "parent_session_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+            }
+        },
+        "messages": [{"role": "user", "content": "search the repo for auth bugs"}]
+    });
+    let explicit_parent = cc_parent(&HeaderMap::new(), &sub_body);
+    let sub_resolved = gateway_proto::session_identity::resolve_scheduler_session_identity(
+        &gateway_proto::session_identity::SessionIdentityInput {
+            request_id: "req-sub-explicit-parent",
+            pool_id: "__virtual_claude__",
+            api_key_id: "k1",
+            machine_id: None,
+            explicit_metadata_session_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            explicit_parent_session_id: explicit_parent.as_deref(),
+            headers: &HeaderMap::new(),
+            body_json: &sub_body,
+        },
+    );
+    assert_eq!(
+        sub_resolved.parent_session_id.as_deref(),
+        Some("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"),
+        "explicit parent_session_id must not be overwritten with child session_id"
     );
 
     // 2. Non-streaming JSON decoding preserves `compaction`, `server_tool_use`,

@@ -194,6 +194,7 @@ pub(super) fn state(
         scheduler: Arc::new(crate::cp_wire::slots::EngineSchedulerPort {
             engine,
             on_resync: Arc::new(|_| {}),
+            release_slot: Arc::new(|_, _| {}),
         }),
         watchdog: Arc::new(NoopWd),
         credentials: Arc::new(NoopCredPort),
@@ -220,6 +221,7 @@ pub(super) fn state(
 
 pub(super) fn auth() -> axum::Extension<AuthContext> {
     axum::Extension(AuthContext {
+        scope: None,
         kind: AuthKind::Session,
         user: Some("fake-admin".into()),
         role: Some("admin".into()),

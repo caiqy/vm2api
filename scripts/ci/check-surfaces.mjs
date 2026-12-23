@@ -11,7 +11,7 @@
  *      legacy/node/src/lib/oauth/auth.js) must resolve unambiguously to one business surface or
  *      shared_runtime bucket.
  *    - Every file under scripts/ and legacy/scripts/ must resolve unambiguously to one script
- *      lifecycle bucket in shared_runtime.
+ *      lifecycle bucket in shared_runtime. SQLite drivers belong only to named offline migration tools.
  *    - A file no rule resolves is a warning by default (in-flight PRs add files before they have an
  *      entry) and an error under `--strict`. Every other registry inconsistency is always an error.
  *    - Every Rust crate under crates/<domain>/<crate> (containing Cargo.toml) must appear in a surface
@@ -33,6 +33,7 @@ import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { readContract } from './check-contracts.mjs'
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..')
 export const VALID_STATES = new Set(['node', 'porting', 'rust-canary', 'rust', 'retired'])
@@ -44,6 +45,7 @@ const SCRIPT_BUCKETS = [
   'retained_shell_and_ops',
   'repo_tooling_and_ci',
   'legacy_node_scripts',
+  'sqlite_migration_scripts',
 ]
 
 function readJson(filePath) {
@@ -170,8 +172,8 @@ function resolveScriptOwner(rawFile, doc) {
 export function collectRegistryIssues(root = REPO_ROOT) {
   const errors = []
   const unclassified = []
-  const doc = readJson(path.join(root, 'contracts', 'surfaces.json'))
-  const routes = readJson(path.join(root, 'contracts', 'routes.json'))
+  const doc = readContract(root, 'surfaces')
+  const routes = readContract(root, 'routes')
   const ownership = readJson(path.join(root, 'contracts', 'data-ownership.json'))
 
   if (!Array.isArray(doc.surfaces) || doc.surfaces.length === 0) {
@@ -311,6 +313,22 @@ export function collectRegistryIssues(root = REPO_ROOT) {
     }
   }
 
+  // Match literal driver imports, not the SQL dialect adapter or migration error messages.
+  const offline = new Set(shared.sqlite_migration_scripts || [])
+  for (const file of offline) {
+    if (!file.startsWith('legacy/scripts/') || !scriptFiles.includes(file)) {
+      errors.push(`SQLite migration tools must name individual files under legacy/scripts/: ${file}`)
+    }
+  }
+  const sqliteImport =
+    /\b(?:from\s*|import\s*(?:\(\s*)?|require\s*\(\s*)['"](?:node:sqlite|better-sqlite3|sqlite3|sqlite)['"]/
+  for (const file of [...srcFiles, ...scriptFiles]) {
+    if (offline.has(file) || !/\.[cm]?js$/.test(file)) continue
+    if (sqliteImport.test(fs.readFileSync(path.join(root, file), 'utf8'))) {
+      errors.push(`SQLite driver outside offline migration tools: ${file}`)
+    }
+  }
+
   return { errors, unclassified }
 }
 
@@ -395,7 +413,7 @@ function main() {
     }
   }
 
-  const doc = readJson(path.join(REPO_ROOT, 'contracts', 'surfaces.json'))
+  const doc = readContract(REPO_ROOT, 'surfaces')
   let changedFiles = opts.changedFiles
   if (changedFiles === null && opts.diffRange) {
     const out = execFileSync('git', ['diff', '--name-only', opts.diffRange], {

@@ -335,6 +335,9 @@ pub struct AnthropicDailySessionGatePolicy {
     /// Tier key (`default`, `pro`, `max_5x`, `max_20x`, `team`, `enterprise`) -> daily new session limit (`0` = unlimited).
     #[serde(default)]
     pub tier_limits: BTreeMap<CompactString, u32>,
+    /// Tier key -> new sessions allowed per rolling 60-minute window (`0` / absent = unlimited).
+    #[serde(default)]
+    pub hourly_tier_limits: BTreeMap<CompactString, u32>,
 }
 
 impl Default for AnthropicDailySessionGatePolicy {
@@ -343,6 +346,7 @@ impl Default for AnthropicDailySessionGatePolicy {
             enabled: false,
             reset_timezone: default_utc_timezone(),
             tier_limits: BTreeMap::new(),
+            hourly_tier_limits: BTreeMap::new(),
         }
     }
 }
@@ -602,6 +606,8 @@ impl CredentialHealthPolicy {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct GeminiTurnBinding {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_generation: Option<String>,
     #[serde(default)]
     pub api_key: bool,
     #[serde(default)]
@@ -717,6 +723,9 @@ pub struct PoolConfig {
     /// Locked D2 default: SpillImmediately.
     #[serde(default)]
     pub session_overflow_policy: SessionOverflowPolicy,
+    /// Claude VM history admission. An absent override inherits routing.pool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reject_foreign_session: Option<CompactString>,
     /// Window (seconds) during which another conversation's session stick marks
     /// a node as occupied for unbound requests (`0` disables idle-first).
     #[serde(default = "default_unbound_idle_first_window_seconds")]
@@ -749,6 +758,12 @@ pub struct PoolConfig {
 }
 
 impl PoolConfig {
+    pub fn idle_window_ms(&self) -> u64 {
+        self.unbound_idle_first_window_seconds
+            .min(self.session_ttl_seconds)
+            .saturating_mul(1000)
+    }
+
     /// Resolve canonical main pool (`anthropic | openai | google`), auto-deriving
     /// from virtual pool ID or `provider_scope` when `main_pool` is omitted.
     pub fn resolved_main_pool(&self) -> Option<MainPoolKind> {
@@ -792,6 +807,7 @@ impl Default for PoolConfig {
             session_ttl_seconds: default_session_ttl_seconds(),
             session_busy_wait_ms: 0,
             session_overflow_policy: SessionOverflowPolicy::SpillImmediately,
+            reject_foreign_session: None,
             unbound_idle_first_window_seconds: default_unbound_idle_first_window_seconds(),
             system_prompt_mode: default_pool_prompt_mode(),
             system_prompt_preset: default_prompt_preset(),
@@ -965,8 +981,20 @@ impl BackendNodeConfig {
     }
 }
 
+/// A pass over an authorized pool. Mixed pools have separate account and channel passes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceRoute {
+    pub pool_id: PoolId,
+    pub node_keys: Vec<NodeKey>,
+    /// An administrator's preferred pool takes precedence over cross-pool affinity.
+    #[serde(default)]
+    pub preferred: bool,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApiKeyScope {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resource_routes: Vec<ResourceRoute>,
     #[serde(default)]
     pub api_key_id: CompactString,
     #[serde(default)]

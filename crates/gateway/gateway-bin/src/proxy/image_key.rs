@@ -24,6 +24,8 @@ impl KeyOperation {
     pub(super) fn classify(req: &Request) -> Self {
         let headers = req.headers();
         let path = req.uri().path();
+        // Reverse proxies may set Connection: upgrade on ordinary HTTP requests.
+        // Only the Upgrade header names a requested protocol switch.
         if [
             "upgrade",
             "sec-websocket-key",
@@ -37,12 +39,6 @@ impl KeyOperation {
         ]
         .iter()
         .any(|name| headers.contains_key(*name))
-            || headers.get_all(header::CONNECTION).iter().any(|v| {
-                v.to_str().is_ok_and(|s| {
-                    s.split(',')
-                        .any(|token| token.trim().eq_ignore_ascii_case("upgrade"))
-                })
-            })
             || url::form_urlencoded::parse(req.uri().query().unwrap_or_default().as_bytes())
                 .any(|(name, _)| name.eq_ignore_ascii_case("_method"))
             || path.contains('%')
@@ -166,6 +162,7 @@ pub(super) async fn check_credentials(
     headers: &HeaderMap,
     uri: &Uri,
     operation: KeyOperation,
+    mut timing: Option<&mut super::CredentialTiming>,
 ) -> Result<Option<ApiKeyAuthRecord>, Response> {
     let tokens = credentials(headers, uri);
     if tokens.is_empty() {
@@ -198,19 +195,22 @@ pub(super) async fn check_credentials(
     let deadline = tokio::time::Instant::now() + Duration::from_millis(ms);
     let mut verified = None;
     for token in &tokens {
-        let Some(key) =
-            tokio::time::timeout_at(deadline, dp.auth_store.authenticate_api_key(token))
-                .await
-                .map_err(|_| {
-                    localized_error_response(
-                        WireProtocol::OpenAiChat,
-                        504,
-                        "gateway_timeout",
-                        format!("pre-commit deadline ({ms}ms) exceeded during authentication"),
-                    )
-                })?
-                .map_err(|_| unavailable())?
-        else {
+        let began = timing.as_ref().map(|_| std::time::Instant::now());
+        let key = tokio::time::timeout_at(deadline, dp.auth_store.authenticate_api_key(token))
+            .await
+            .map_err(|_| {
+                localized_error_response(
+                    WireProtocol::OpenAiChat,
+                    504,
+                    "gateway_timeout",
+                    format!("pre-commit deadline ({ms}ms) exceeded during authentication"),
+                )
+            })?
+            .map_err(|_| unavailable())?;
+        if let (Some(timing), Some(began)) = (timing.as_deref_mut(), began) {
+            timing.lookup_us += began.elapsed().as_micros() as u64;
+        }
+        let Some(key) = key else {
             continue;
         };
         if key.key_mode == KeyMode::ImageOnly
@@ -245,7 +245,7 @@ pub(super) async fn dispatch(
             return p2_routes::handle_me_usage(state, dp, req.headers(), req.uri()).await;
         }
         KeyOperation::Models => {
-            let (key, _) = match super::auth_quota::authenticate_and_gate_quota_inner(
+            let (key, _, _) = match super::auth_quota::authenticate_and_gate_quota_inner(
                 dp,
                 None,
                 req.headers(),
@@ -255,6 +255,7 @@ pub(super) async fn dispatch(
                 None,
                 Some(key),
                 operation,
+                None,
             )
             .await
             {
@@ -342,7 +343,7 @@ pub(super) async fn dispatch(
     }
     let id = format!("img_{}", uuid::Uuid::new_v4().simple());
     let execute = async {
-        let (key, _) = super::auth_quota::authenticate_and_gate_quota_inner(
+        let (key, _, _) = super::auth_quota::authenticate_and_gate_quota_inner(
             dp,
             state.rate_limiter.as_ref(),
             &parts.headers,
@@ -356,6 +357,7 @@ pub(super) async fn dispatch(
             )),
             Some(key),
             operation,
+            None,
         )
         .await?;
         request

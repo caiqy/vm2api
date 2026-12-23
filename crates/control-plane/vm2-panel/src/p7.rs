@@ -24,9 +24,16 @@ pub trait GeminiInventory: Send + Sync {
 }
 
 /// Scheduler side effects of pool writes.
+#[async_trait]
 pub trait SchedulerHooks: Send + Sync {
     /// `notifySchedulerConfigChanged(reason)` (vm-pools routes).
     fn config_changed(&self, reason: &str);
+
+    /// Clear the live binding and flush its routing update before returning.
+    async fn delete_sticky(
+        &self,
+        query: scheduler_proto::StickyQuery,
+    ) -> Result<usize, &'static str>;
 }
 
 /// Values that depend on the live routing config.
@@ -60,6 +67,8 @@ pub struct P7Deps {
     pub cluster: Option<Arc<dyn crate::handlers::cluster::ClusterApi>>,
     /// The cluster routes' read cache (`cachedRead`, container TTY cache).
     pub cluster_cache: Arc<crate::handlers::cluster::ClusterCache>,
+    /// Plain machines (`/api/panel/machines/*`).
+    pub machines: Option<Arc<vm2_cluster::machines::Machines>>,
 }
 
 /// No slots.
@@ -85,8 +94,13 @@ impl GeminiInventory for NoGemini {
 /// Scheduler hooks that do nothing.
 pub struct NoSchedulerHooks;
 
+#[async_trait]
 impl SchedulerHooks for NoSchedulerHooks {
     fn config_changed(&self, _reason: &str) {}
+
+    async fn delete_sticky(&self, _: scheduler_proto::StickyQuery) -> Result<usize, &'static str> {
+        Err("scheduler_unavailable")
+    }
 }
 
 /// The panel was built without P7 deps: Node's generic 500.

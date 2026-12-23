@@ -126,7 +126,13 @@ import {
 } from '../transport/codex-kernel-supervisor.mjs'
 import { listOfficialModels, seedModelCatalog } from '../protocol/models.mjs'
 import { jevUsageDroppedEvents, jevUsageStorageErrors } from '../protocol/jev-usage.mjs'
-import { getModelPolicy, saveModelPolicy, resetModelPolicy, listPolicyModels } from '../protocol/model-policy.mjs'
+import {
+  getModelPolicy,
+  saveModelPolicy,
+  resetModelPolicy,
+  listPolicyModels,
+  normalizePolicy,
+} from '../protocol/model-policy.mjs'
 import {
   getGptModelPolicy,
   listGptPolicyModels,
@@ -321,7 +327,7 @@ import { successCountSince } from '../pool/warmup-monitor.mjs'
 import { snapshotDatabaseMetricsAsync } from '../db/database-metrics.mjs'
 import { queryActiveUsage } from '../oauth/active-usage-query.mjs'
 import { getUsageCache } from '../oauth/usage-cache.mjs'
-import { DB_INSTANCE_ID, getDb, getDbEngine, getDbPath, getPgPool, isDbOpen } from '../db/database.mjs'
+import { DB_INSTANCE_ID, getDb, getDbEngine, getPgPool, isDbOpen } from '../db/database.mjs'
 import { VmPoolsRepo } from '../db/repos/vm-pools-repo.mjs'
 import { usagePoolEnabled, usageRead } from '../db/sqlite-pool.mjs'
 import { PANEL_STATUS_SYM, createSendCachedJson, deriveEtag } from '../http/respond.mjs'
@@ -3378,7 +3384,6 @@ export function createPanelHandler(ctx) {
         const bypass = url.searchParams.get('refresh') === '1'
         const entry = await snapshotDatabaseMetricsAsync({
           db: getDb(),
-          dbPath: getDbPath(),
           pgPool: getPgPool(),
           usageCache: getUsageCache(),
           cacheRuntime: getCacheRuntime(),
@@ -11050,6 +11055,7 @@ export function createPanelHandler(ctx) {
           res,
           200,
           panel.ok({
+            ...(url.searchParams.get('presets') === '1' ? { presets: normalizePolicy({}).models } : {}),
             policy: pol,
             models: listPolicyModels(),
             effective: listOfficialModels(),

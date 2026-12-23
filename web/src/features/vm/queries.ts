@@ -1,4 +1,4 @@
-import { queryOptions } from '@tanstack/react-query'
+import { keepPreviousData, queryOptions } from '@tanstack/react-query'
 import type {
   OfficialCcBootstrapPayload,
   TestModelsPayload,
@@ -31,6 +31,7 @@ export function vmsListQueryOptions(refetchInterval?: number) {
         items: data.items || [],
         pool_queue: data.pool_queue,
         main_pools: data.main_pools,
+        viewer_usage: data.viewer_usage ?? null,
       }
     },
     ...(refetchInterval
@@ -123,6 +124,14 @@ export type CragHostStatus = {
     slot_limit?: number
   }>
   reclaim_pending_count?: number
+  /** Running local KVM slots whose guest is not confirmed on the current host grant: the
+   * guest may still hold the old grant behind a `sync-pending` fence, where the kernel
+   * refuses requests. Retried every 15 s until a delivery is confirmed. */
+  kvm_sync_pending?: Array<{
+    vm_id: string
+    state: 'unverified' | 'failed' | 'blocked'
+    code: string
+  }>
   reclaim_supported?: boolean
   upgrade_available?: boolean
   runtime?: CragRuntime
@@ -366,5 +375,57 @@ export function officialCcBootstrapQueryOptions(id: string, enabled = true) {
     enabled,
     refetchInterval: (query) =>
       query.state.data?.status?.status === 'running' ? 2500 : false,
+  })
+}
+
+export type VmHealthRange = '24h' | '7d'
+
+export type VmHealthPayload = {
+  range: VmHealthRange
+  slot_min: number
+  start: string
+  buckets: Array<[number, number]> | null
+  top_errors: Array<{
+    code: string
+    status: number | null
+    count: number
+    last_at: string
+  }>
+}
+
+/** 展开明细的请求健康：按需取，30 秒内复用。 */
+export function vmHealthQueryOptions(
+  id: string,
+  range: VmHealthRange,
+  isGemini = false
+) {
+  return queryOptions({
+    queryKey: [
+      'panel',
+      isGemini ? 'gemini' : 'vm',
+      id,
+      'health',
+      range,
+    ] as const,
+    queryFn: () =>
+      api<VmHealthPayload>(
+        isGemini
+          ? `/api/panel/gemini/environments/${encodeURIComponent(id)}/health?range=${range}`
+          : `/api/panel/vms/${encodeURIComponent(id)}/health?range=${range}`
+      ),
+    placeholderData: keepPreviousData,
+    staleTime: 30_000,
+  })
+}
+
+export function vmStatsDetailQueryOptions(id: string, isGemini = false) {
+  return queryOptions({
+    queryKey: ['panel', isGemini ? 'gemini-stats' : 'vm', id] as const,
+    queryFn: () =>
+      api<VmDetailPayload>(
+        isGemini
+          ? `/api/panel/gemini/environments/${encodeURIComponent(id)}/stats`
+          : `/api/panel/vms/${encodeURIComponent(id)}`
+      ),
   })
 }

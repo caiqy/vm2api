@@ -7,6 +7,7 @@ import {
   Hourglass,
   Layers,
   Link2,
+  ShieldCheck,
   type LucideIcon,
 } from 'lucide-react'
 import { fmtDuration } from '@/lib/format'
@@ -14,13 +15,11 @@ import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
 import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
-import { SEAT_CAP_MAX, SeatCells } from '@/components/scheduler-viz'
-import { SEAT_CAP_STEPS, withCurrent } from '@/features/vm/scheduling-steps'
+import { SeatCells } from '@/components/scheduler-viz'
 import { PoolLivePanel } from './pool-live-panel'
 import {
   FAILOVER_DEFAULTS,
   POOL_DEFAULTS,
-  effectiveSeatCap,
   normalizeModeBBuilderProfile,
   normalizeModeBMaxBuilders,
   normalizePoolStrategy,
@@ -38,7 +37,12 @@ import { SettingsDialog } from './settings-dialog'
 import { useSettingsDialog } from './use-settings-dialog'
 
 type Obj = Record<string, unknown>
-type PoolDialog = 'strategy' | 'seats' | 'queue' | 'retry'
+type PoolDialog = 'strategy' | 'seats' | 'queue' | 'retry' | 'foreign'
+const foreignSessionModes: [string, string][] = [
+  ['off', '关闭'],
+  ['observe', '观察模式'],
+  ['enforce', '强制执行'],
+]
 
 type PoolPaneProps = {
   pool: Obj
@@ -325,11 +329,6 @@ export function PoolPane({
 }: PoolPaneProps) {
   const strategy = normalizePoolStrategy(pool.strategy)
   const resetPriority = pool.reset_priority !== false
-  const physicalSlots = Math.min(
-    SEAT_CAP_MAX,
-    Math.max(1, numOf(inference, 'session_slots', SEAT_CAP_MAX))
-  )
-  const seatCap = effectiveSeatCap(pool, inference)
   const queueMax = numOf(pool, 'queue_max', POOL_DEFAULTS.queue_max)
   const fallbackWait = numOf(
     pool,
@@ -394,7 +393,13 @@ export function PoolPane({
     const poolDraft = drafts.pool
     const failoverDraft = drafts.failover
     const inferenceDraft = drafts.inference
-    if (dialog === 'strategy') {
+    if (dialog === 'foreign') {
+      onPoolChange({
+        reject_foreign_session: poolDraft.reject_foreign_session ?? 'off',
+        foreign_session_retention_days:
+          poolDraft.foreign_session_retention_days ?? 0,
+      })
+    } else if (dialog === 'strategy') {
       const rawIdleWin = poolDraft.unbound_idle_first_window_seconds
       onPoolChange({
         strategy: poolDraft.strategy,
@@ -406,7 +411,6 @@ export function PoolPane({
       })
     } else if (dialog === 'seats') {
       onInferenceChange({
-        session_slots: inferenceDraft.session_slots,
         prewarm_enabled: inferenceDraft.prewarm_enabled === true,
         mode_b_builder_profile: normalizeModeBBuilderProfile(
           inferenceDraft.mode_b_builder_profile
@@ -464,7 +468,9 @@ export function PoolPane({
         ? '会话占位容量'
         : dialog === 'queue'
           ? '排队等待'
-          : '重试与切号'
+          : dialog === 'foreign'
+            ? '拒绝外来会话'
+            : '重试与切号'
 
   return (
     <div className='space-y-4'>
@@ -490,7 +496,7 @@ export function PoolPane({
         <SummaryButton
           icon={Armchair}
           title='会话占位容量'
-          value={`${seatCap} 个 / 实例`}
+          value='按套餐或单账号配置'
           desc='按活跃会话占用，请求结束后即释放'
           pending={pendingCards ? !!pendingCards.seats : pending}
           disabled={saving}
@@ -508,6 +514,18 @@ export function PoolPane({
       </div>
       <div className='flex flex-wrap items-center gap-x-4 gap-y-2 rounded-lg border px-3 py-2 text-xs'>
         <span className='font-medium'>辅助设置</span>
+        <button
+          type='button'
+          disabled={saving}
+          className='inline-flex min-h-11 items-center gap-1 text-primary hover:underline disabled:cursor-not-allowed disabled:opacity-50'
+          onClick={openDialog('foreign')}
+        >
+          <ShieldCheck className='size-3.5' aria-hidden />
+          拒绝外来会话 ·{' '}
+          {foreignSessionModes.find(
+            ([key]) => key === pool.reject_foreign_session
+          )?.[1] ?? '关闭'}
+        </button>
         <button
           type='button'
           disabled={saving}
@@ -552,77 +570,42 @@ export function PoolPane({
                 }
               />
             </div>
-            {normalizePoolStrategy(poolDraft.strategy) === 'cache_first' ? (
-              <div className='space-y-2 rounded-md border px-3 py-2.5'>
-                <div className='flex flex-wrap items-center justify-between gap-3'>
-                  <div className='min-w-44 flex-1'>
-                    <Label htmlFor='pool-idle-first-window'>
-                      无绑定会话空闲优先窗口（秒）
-                    </Label>
-                    <p className='text-xs leading-5 text-muted-foreground'>
-                      缓存优先下，无会话绑定的新请求优先避开此窗口内有异机活跃对话的节点（默认
-                      300 秒，仅对 Claude / Google / 混合池生效；设 0
-                      关闭空闲优先，各分组池可独立覆盖）。
-                    </p>
-                  </div>
-                  <DraftIntInput
-                    id='pool-idle-first-window'
-                    step={60}
-                    min={0}
-                    max={86400}
-                    fallback={POOL_DEFAULTS.unbound_idle_first_window_seconds}
-                    className='h-9 w-32 font-mono tabular-nums'
-                    value={numOf(
-                      poolDraft,
-                      'unbound_idle_first_window_seconds',
-                      POOL_DEFAULTS.unbound_idle_first_window_seconds
-                    )}
-                    onCommit={(unbound_idle_first_window_seconds) =>
-                      updateDraft('pool', {
-                        unbound_idle_first_window_seconds,
-                      })
-                    }
-                  />
+            <div className='space-y-2 rounded-md border px-3 py-2.5'>
+              <div className='flex flex-wrap items-center justify-between gap-3'>
+                <div className='min-w-44 flex-1'>
+                  <Label htmlFor='pool-idle-first-window'>
+                    无绑定会话空闲优先窗口（秒）
+                  </Label>
+                  <p className='text-xs leading-5 text-muted-foreground'>
+                    请求成功后保留主会话占位，最长为会话粘性时长。默认 300
+                    秒，设为 0
+                    立即释放。缓存优先策略也使用此窗口，各分组池可独立覆盖。
+                  </p>
                 </div>
+                <DraftIntInput
+                  id='pool-idle-first-window'
+                  step={60}
+                  min={0}
+                  max={86400}
+                  fallback={POOL_DEFAULTS.unbound_idle_first_window_seconds}
+                  className='h-9 w-32 font-mono tabular-nums'
+                  value={numOf(
+                    poolDraft,
+                    'unbound_idle_first_window_seconds',
+                    POOL_DEFAULTS.unbound_idle_first_window_seconds
+                  )}
+                  onCommit={(unbound_idle_first_window_seconds) =>
+                    updateDraft('pool', {
+                      unbound_idle_first_window_seconds,
+                    })
+                  }
+                />
               </div>
-            ) : null}
+            </div>
           </>
         ) : null}
         {dialog === 'seats' ? (
           <>
-            <div className='space-y-2'>
-              <Label>每台实例会话占位上限</Label>
-              <ChipGroup
-                label='每台实例会话占位上限'
-                value={Math.min(
-                  SEAT_CAP_MAX,
-                  Math.max(
-                    1,
-                    numOf(inferenceDraft, 'session_slots', SEAT_CAP_MAX)
-                  )
-                )}
-                options={withCurrent(
-                  SEAT_CAP_STEPS.map((value): [number, string] => [
-                    value,
-                    String(value),
-                  ]),
-                  physicalSlots
-                )}
-                onChange={(value) =>
-                  updateDraft('inference', { session_slots: value })
-                }
-              />
-              <SeatCells
-                used={0}
-                max={Math.min(
-                  SEAT_CAP_MAX,
-                  Math.max(
-                    1,
-                    numOf(inferenceDraft, 'session_slots', SEAT_CAP_MAX)
-                  )
-                )}
-              />
-            </div>
             <div className='flex items-center justify-between gap-4 rounded-md border px-3 py-2.5'>
               <Label htmlFor='pool-max-primary-sessions'>主会话上限</Label>
               <FamilyLimitSelect
@@ -641,12 +624,14 @@ export function PoolPane({
               />
             </div>
             <div className='flex flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-2.5'>
-              <Label htmlFor='pool-max-subagents'>每会话子代理上限</Label>
+              <Label htmlFor='pool-max-subagents'>
+                OpenAI / Gemini 每会话子代理上限
+              </Label>
               <FamilyLimitSelect
                 id='pool-max-subagents'
                 label='每会话子代理上限'
                 min={0}
-                emptyText='不限（每个子代理单独占用 1 个会话占位）'
+                emptyText='不限（共享主会话占位）'
                 value={
                   typeof poolDraft.max_subagents_per_session === 'number'
                     ? poolDraft.max_subagents_per_session
@@ -775,6 +760,48 @@ export function PoolPane({
               )}
               deadline={deadline}
             />
+          </>
+        ) : null}
+        {dialog === 'foreign' ? (
+          <>
+            <div className='space-y-3'>
+              <p className='text-sm'>
+                Claude
+                订阅账号收到带历史回复或工具结果的请求时，检查当前用户在本平台的会话记录。分组池可独立覆盖此设置。
+              </p>
+              <ChipGroup
+                label='外来会话处理方式'
+                value={String(poolDraft.reject_foreign_session ?? 'off')}
+                options={foreignSessionModes}
+                onChange={(value) =>
+                  updateDraft('pool', { reject_foreign_session: value })
+                }
+              />
+              <p className='text-xs leading-5 text-muted-foreground'>
+                建议先观察。观察模式会放行并在请求日志中标记未验证的历史。强制执行时会拒绝这些请求，提示用户新建会话。开启前已有的对话也可能被拒绝。
+              </p>
+            </div>
+            <div className='space-y-3 rounded-lg border p-3'>
+              <p className='text-sm font-medium'>可信会话记录保留期限</p>
+              <ChipGroup
+                label='可信会话记录保留期限'
+                value={Number(poolDraft.foreign_session_retention_days ?? 0)}
+                options={[
+                  [7, '7 天'],
+                  [30, '30 天'],
+                  [90, '90 天'],
+                  [180, '180 天'],
+                  [0, '永久'],
+                ]}
+                onChange={(value) =>
+                  updateDraft('pool', { foreign_session_retention_days: value })
+                }
+              />
+              <p className='text-xs leading-5 text-muted-foreground'>
+                所有分组共用。按最后一次成功请求计算，过期后续聊需要重新验证。仅保存会话标识摘要和时间。缺少会话
+                ID 时根据首轮内容等信息推断，可能误判。
+              </p>
+            </div>
           </>
         ) : null}
         {dialog === 'retry' ? (

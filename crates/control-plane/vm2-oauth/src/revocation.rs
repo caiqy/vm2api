@@ -85,6 +85,7 @@ pub fn classify_credential_refresh(result: &Value) -> &'static str {
     }
     if status == 429.0
         || status >= 500.0
+        || matches!(code.as_str(), "credential_required" | "proxy_required")
         || WORKER_TRANSPORT_CODES.is_match(&code)
         || RETRYABLE.is_match(&blob)
     {
@@ -637,7 +638,7 @@ pub fn normalize_dead_slot_reap_config(raw: Option<&Value>) -> DeadSlotReapConfi
     }
 }
 
-/// `normalizeDeathReason` for `anthropic` / `openai`.
+/// `normalizeDeathReason` for `anthropic` / `openai` / `gemini`.
 pub fn normalize_death_reason(provider: &str, reason: &str) -> String {
     let raw = reason.trim().to_lowercase();
     if raw.is_empty() || EXCLUDED_NON_TERMINAL.contains(&raw.as_str()) {
@@ -662,6 +663,11 @@ pub fn normalize_death_reason(provider: &str, reason: &str) -> String {
             }
             _ => raw,
         },
+        "gemini" => match raw.as_str() {
+            "account_suspended" | "gemini_account_suspended" => "account_suspended".into(),
+            "account_tos_disabled" | "tos_violation" => "account_tos_disabled".into(),
+            _ => raw,
+        },
         _ => raw,
     }
 }
@@ -677,8 +683,32 @@ pub fn is_terminal_account_death_reason(provider: &str, reason: &str) -> bool {
         ]
         .contains(&n.as_str()),
         "openai" => ["oauth_revoked", "organization_disabled"].contains(&n.as_str()),
+        "gemini" => [
+            "reauth_required",
+            "account_suspended",
+            "account_tos_disabled",
+            "permanent_ban",
+        ]
+        .contains(&n.as_str()),
         _ => false,
     }
+}
+
+#[test]
+fn gemini_terminal_reasons_are_provider_specific() {
+    for reason in [
+        " GEMINI_ACCOUNT_SUSPENDED ",
+        "tos_violation",
+        "permanent_ban",
+    ] {
+        assert_eq!(death_lifecycle_status_of("gemini", reason), Some("banned"));
+        assert_eq!(death_lifecycle_status_of("openai", reason), None);
+    }
+    assert_eq!(death_lifecycle_status_of("gemini", "quota_exhausted"), None);
+    assert_eq!(
+        normalize_death_reason("gemini", "tos_violation"),
+        "account_tos_disabled"
+    );
 }
 
 /// `deathLifecycleStatusOf`: `banned` | `revoked` for terminal reasons.
@@ -1039,6 +1069,9 @@ pub fn mark_vm_refresh_error(
         };
         let mut detail = Map::new();
         detail.insert("refresh_error".into(), json!(code));
+        if truthy(result.get("grant_rejected")) {
+            detail.insert("grant_rejected".into(), Value::Bool(true));
+        }
         if let Some(m) = &detail_msg {
             detail.insert("message".into(), json!(m));
         }

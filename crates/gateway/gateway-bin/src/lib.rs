@@ -9,6 +9,8 @@ pub mod cp_routes;
 pub mod cp_wire;
 pub mod decompress;
 pub mod events;
+mod execution;
+pub mod extensions;
 pub mod foreign_load;
 pub mod google_ai_plan_routes;
 pub mod handover;

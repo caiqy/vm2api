@@ -27,6 +27,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+mod admission;
 mod billing;
 mod concurrency_rpm;
 mod images;
@@ -35,6 +36,7 @@ mod lua;
 mod panel_session;
 mod pg;
 mod quota;
+mod request_quota;
 mod self_usage;
 
 use billing::StagedOverlayOp;
@@ -73,7 +75,9 @@ const DEFAULT_API_KEY_L2_TTL_MS: u64 = 300_000;
 const DEFAULT_API_KEY_NEG_TTL_MS: u64 = 30_000;
 const DEFAULT_SLOT_TTL_SEC: u64 = 300;
 const DEFAULT_INFLIGHT_LEASE_MS: u64 = 30_000;
-const CACHE_SCHEMA_VERSION: u32 = 2;
+// Keep the shared invalidation namespace. Old gateways reject v3, and a v2
+// entry written during rollback lacks the policy even for an unbound all key.
+const CACHE_SCHEMA_VERSION: u32 = 3;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct VersionedCacheEnvelope<T> {
@@ -126,6 +130,7 @@ impl Default for AuthStoreConfig {
 /// write-behind (routed to `redis-state` when configured), and synchronous cap-hit
 /// immediate flush + invalidation.
 pub struct GatewayAuthStore {
+    request_hold: Option<request_quota::RequestHold>,
     instance_id: String,
     next_op_seq: Arc<AtomicU64>,
     db: StoreDatabase,
@@ -182,6 +187,7 @@ impl GatewayAuthStore {
             .panel_admin
             .unwrap_or_else(resolve_panel_admin_from_env);
         let store = Arc::new(Self {
+            request_hold: None,
             instance_id: uuid::Uuid::new_v4().simple().to_string(),
             next_op_seq: Arc::new(AtomicU64::new(1)),
             db,
@@ -283,6 +289,8 @@ impl GatewayAuthStore {
 
     fn clone_handle(&self) -> Self {
         Self {
+            // A background flusher handles many unrelated ops. It never owns a request.
+            request_hold: None,
             instance_id: self.instance_id.clone(),
             next_op_seq: Arc::clone(&self.next_op_seq),
             db: self.db.clone(),
@@ -473,7 +481,7 @@ impl GatewayAuthStore {
         }
     }
 
-    async fn load_key_by_id_from_db(
+    pub async fn load_key_by_id_from_db(
         &self,
         key_id: &str,
     ) -> Result<Option<ApiKeyAuthRecord>, StoreError> {
@@ -485,6 +493,79 @@ impl GatewayAuthStore {
 
 #[async_trait]
 impl AuthStore for GatewayAuthStore {
+    async fn claude_session_known(&self, digest: &str, days: i32) -> Result<bool, StoreError> {
+        let db = self
+            .db
+            .pool()
+            .get()
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        db.query_opt(
+            "SELECT 1 FROM claude_session_trust WHERE session_digest = $1 AND
+             ($2::int = 0 OR last_success_at > statement_timestamp() - make_interval(days => $2))",
+            &[&digest, &days],
+        )
+        .await
+        .map(|row| row.is_some())
+        .map_err(|e| StoreError::Database(e.to_string()))
+    }
+
+    async fn confirm_claude_session(&self, digest: &str, days: i32) -> Result<(), StoreError> {
+        let db = self
+            .db
+            .pool()
+            .get()
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        // Expiry is enforced on reads. Bound physical cleanup and never delete a
+        // concurrently refreshed row or the row being confirmed by this request.
+        db.execute(
+            "WITH expired AS (
+                DELETE FROM claude_session_trust WHERE session_digest IN (
+                    SELECT session_digest FROM claude_session_trust
+                    WHERE $2::int > 0 AND session_digest <> $1
+                      AND last_success_at <= statement_timestamp() - make_interval(days => $2)
+                    ORDER BY last_success_at LIMIT 16 FOR UPDATE SKIP LOCKED
+                )
+            )
+            INSERT INTO claude_session_trust (session_digest) VALUES ($1)
+            ON CONFLICT (session_digest) DO UPDATE SET last_success_at =
+                GREATEST(claude_session_trust.last_success_at, EXCLUDED.last_success_at)",
+            &[&digest, &days],
+        )
+        .await
+        .map_err(|e| StoreError::Database(e.to_string()))?;
+        Ok(())
+    }
+
+    async fn reserve_request_quota(
+        &self,
+        key_id: &str,
+        request_id: &str,
+    ) -> Result<Option<Arc<dyn AuthStore>>, StoreError> {
+        self.reserve_request_quota_impl(key_id, request_id, false)
+            .await
+    }
+
+    async fn reserve_after_admission(
+        &self,
+        key_id: &str,
+        request_id: &str,
+        hint_clear: bool,
+    ) -> Result<Option<Arc<dyn AuthStore>>, StoreError> {
+        self.reserve_request_quota_impl(key_id, request_id, hint_clear)
+            .await
+    }
+
+    async fn admit_ingress(
+        &self,
+        key: &ApiKeyAuthRecord,
+        now_ms: u64,
+        request_id: &str,
+    ) -> Result<(RpmCheckResult, Option<ConcurrencyPermit>), StoreError> {
+        self.admit_ingress_impl(key, now_ms, request_id).await
+    }
+
     fn image_billing_pool(&self) -> Option<&crate::PgPool> {
         Some(self.db.pool())
     }
@@ -902,17 +983,18 @@ fn decode_cached_api_key_value(val: &serde_json::Value) -> Option<ApiKeyAuthReco
 }
 
 #[test]
-fn auth_cache_requires_v2_and_explicit_consistent_mode() {
+fn auth_cache_requires_v3_and_explicit_consistent_mode() {
     use serde_json::json;
     let mut data = json!(ApiKeyAuthRecord::default());
-    assert!(decode_cached_api_key_value(&json!({"v":2,"data":data})).is_some());
+    assert!(decode_cached_api_key_value(&json!({"v":3,"data":data})).is_some());
+    assert!(decode_cached_api_key_value(&json!({"v":2,"data":data})).is_none());
     assert!(decode_cached_api_key_value(&json!({"v":1,"data":data})).is_none());
     assert!(decode_cached_api_key_value(&data).is_none());
     data.as_object_mut().unwrap().remove("key_mode");
-    assert!(decode_cached_api_key_value(&json!({"v":2,"data":data})).is_none());
+    assert!(decode_cached_api_key_value(&json!({"v":3,"data":data})).is_none());
     for mode in ["unknown", "image_only"] {
         data["key_mode"] = json!(mode);
-        assert!(decode_cached_api_key_value(&json!({"v":2,"data":data})).is_none());
+        assert!(decode_cached_api_key_value(&json!({"v":3,"data":data})).is_none());
     }
 }
 
@@ -923,3 +1005,55 @@ mod master_panel_auth_tests;
 #[cfg(test)]
 #[path = "auth/tests/atomic_window.rs"]
 mod atomic_window_tests;
+
+#[cfg(test)]
+#[path = "auth/tests/request_quota.rs"]
+mod request_quota_tests;
+
+#[cfg(test)]
+#[tokio::test]
+async fn foreign_session_trust_survives_restart_refreshes_and_expires() {
+    use crate::{GatewayCacheConfig, db::test_pg::IsolatedPgSchema};
+    let Some(pg) = IsolatedPgSchema::open("sessiontrust", 4).await else {
+        return;
+    };
+    let db = pg.pool.get().await.unwrap();
+    db.batch_execute("CREATE TABLE scheduler_pools (id TEXT PRIMARY KEY)")
+        .await
+        .unwrap();
+    db.batch_execute(include_str!(
+        "../../../../migrations/060_claude_session_trust.sql"
+    ))
+    .await
+    .unwrap();
+    let open = || {
+        GatewayAuthStore::new(
+            pg.db(),
+            Arc::new(GatewayCache::new(GatewayCacheConfig::default())),
+            AuthStoreConfig::default(),
+        )
+    };
+    assert!(!open().claude_session_known("a", 0).await.unwrap());
+    open().confirm_claude_session("a", 30).await.unwrap();
+    assert!(open().claude_session_known("a", 30).await.unwrap());
+    db.execute(
+        "UPDATE claude_session_trust SET last_success_at = now() - interval '31 days'",
+        &[],
+    )
+    .await
+    .unwrap();
+    assert!(!open().claude_session_known("a", 30).await.unwrap());
+    assert!(open().claude_session_known("a", 0).await.unwrap());
+    open().confirm_claude_session("a", 30).await.unwrap();
+    assert!(open().claude_session_known("a", 30).await.unwrap());
+    db.execute(
+        "UPDATE claude_session_trust SET last_success_at = now() - interval '31 days'",
+        &[],
+    )
+    .await
+    .unwrap();
+    open().confirm_claude_session("b", 30).await.unwrap();
+    assert!(!open().claude_session_known("a", 0).await.unwrap());
+    drop(db);
+    pg.cleanup().await;
+}
