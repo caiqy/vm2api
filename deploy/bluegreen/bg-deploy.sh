@@ -116,6 +116,19 @@ node_internal_port() {
   return 1
 }
 cname() { echo "$BG_NAME-$1"; }
+# docker kill 即使只发控制信号也可能标记为手动停止，导致 unless-stopped 失效。
+# 在容器内部给 PID 1 发信号（有 init 时由它转发）。拒绝共享 PID 命名空间，
+# 并按检查过的容器 ID 执行，避免同名容器被替换后误发给其他进程。
+control_signal() { # control_signal <color> <0|USR1|USR2|HUP>
+  local target private_pid='^[0-9a-f]{64}:(private)?$'
+  case "$2" in 0|USR1|USR2|HUP) ;; *) return 1 ;; esac
+  target=$(docker inspect -f '{{.Id}}:{{.HostConfig.PidMode}}' "$(cname "$1")") || return 1
+  if [[ ! $target =~ $private_pid ]]; then
+    log "refusing to signal $1: expected a private PID namespace"
+    return 1
+  fi
+  docker exec "${target%%:*}" /bin/sh -c 'kill "-$1" 1' sh "$2"
+}
 dc() { # dc <color> <compose args...>
   local c=$1 f files=() nip
   shift
@@ -169,7 +182,7 @@ finish() { # finish <old> <new>
   dc "$old" down --timeout 5 >/dev/null 2>&1 || true
   hap_set "$old" maint
   hap_save
-  docker kill --signal=HUP "$(cname "$new")" >/dev/null
+  control_signal "$new" HUP
   log "$old exited; $new exclusive pass started"
 }
 
@@ -362,8 +375,12 @@ else
 fi
 
 # 2 旧实例让出领导权
+# 先验证两边都能向自己的 PID 1 发信号，权限或命名空间有问题时保留旧 leader。
+if ! control_signal "$old" 0 || ! control_signal "$new" 0; then
+  abort "control signal preflight failed"
+fi
 since=$(date -u +%Y-%m-%dT%H:%M:%S)
-docker kill --signal=USR1 "$(cname "$old")" >/dev/null
+control_signal "$old" USR1 || log "SIGUSR1 delivery uncertain; checking handover logs"
 if ! wait_log "$(cname "$old")" "$since" '"event":"handover-released","ok":true' 20; then
   # 收到 USR1 后它先停后台任务、打 handover-jobs-stopped，再落盘、释放锁。只要它开始了让权，
   # 无论锁放没放，都要重启才能重新做完整的 leader（会中断一次）；只删新颜色会让它停着后台任务，
@@ -378,14 +395,17 @@ if ! wait_log "$(cname "$old")" "$since" '"event":"handover-released","ok":true'
 fi
 
 # 3 新实例激活（marker 先写：之后新容器若重启，直接以 leader 启动）
+# 已让权的旧实例也可能自动重启；不要让它在切流期间重新争抢 leader。
+rm -f "data/run/bg-active-$old"
 touch "data/run/bg-active-$new"
 since=$(date -u +%Y-%m-%dT%H:%M:%S)
-docker kill --signal=USR2 "$(cname "$new")" >/dev/null
+control_signal "$new" USR2 || log "SIGUSR2 delivery uncertain; checking activation logs"
 if ! wait_log "$(cname "$new")" "$since" '"event":"standby-activated"' 40; then
   # 旧实例已停后台任务、没有锁：重启它（会中断一次）让它重新做 leader
   rm -f "data/run/bg-active-$new"
   dc "$new" down --timeout 5 || true
   log "FAILED: $new did not activate; restarting $old as leader"
+  touch "data/run/bg-active-$old"
   docker restart -t 100 "$(cname "$old")"
   exit 1
 fi

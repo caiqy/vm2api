@@ -35,6 +35,7 @@ deploy/bluegreen/bg-deploy.sh --restart  # 普通重启当前颜色：带需要�
 
 重叠期间的保证：
 
+- **异常重启**：两色必须使用独立 PID 命名空间。脚本在容器内向 PID 1 发送 `USR1`、`USR2` 和 `HUP`，避免 `docker kill --signal` 把仍在服务的容器标记为手动停止、抑制 `unless-stopped`。让权前先检查两边的信号权限；让权后将启动标记转给新颜色，激活失败则在重启旧颜色前恢复旧标记。只有明确停用旧颜色时才用 `docker kill --signal=TERM`。
 - **锁**：只有 leader 持有数据目录锁；draining 实例的面板/管理接口返回 503 `controller_draining`。`SIGUSR1` 只对蓝绿实例（`KIN_STANDBY=1`）生效。
 - **容量**：draining 实例把在途请求占用的槽、账号、席位（含已离开原槽、子代理还在跑的 family 席位）和托管 key 的并发写进 `data/run/handover-load.json`，新 leader 调度时算进去，不会把一个槽超发到两倍。文件超过 15 秒没刷新时保留最后一份快照（日志 `handover-load-stale`，恢复时 `handover-load-fresh`），旧实例退出、文件被删或 60 秒无刷新才撤掉。
 - **共享资源**：每个颜色有自己的 api-kernel socket；draining 实例关停时不删节点 relay socket；出口容器、gate、内核重启、备份都等旧实例退出后再做。
@@ -141,4 +142,3 @@ docker compose up -d
 - 仅新增另一种引擎的迁移文件时，当前引擎不会执行，照常蓝绿。
 - 检查本身出错（检查容器起不来、读不了库）时按「需要停机」处理。
 - 回滚：旧版本只按自己的迁移文件执行，多出来的列、表和 `schema_migrations` 记录不影响它。
-

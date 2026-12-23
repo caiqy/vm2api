@@ -8,9 +8,73 @@ import unittest
 
 
 SCRIPT = Path(__file__).resolve().parents[2] / "deploy/bluegreen/bg-deploy.sh"
-DEFS, MARKER, _ = SCRIPT.read_text().partition('\nactive=$(cat ')
+DEFS, MARKER, BODY = SCRIPT.read_text(encoding='utf-8').partition('\nactive=$(cat ')
 if not MARKER:
     raise RuntimeError("blue/green dispatch marker not found")
+
+
+class SignalTests(unittest.TestCase):
+    def handover(self, mode='', fail_activation=False):
+        steps = BODY[BODY.index('# 2 旧实例让出领导权'):BODY.index('# 4 切流量')]
+        script = DEFS + r'''
+old=green new=blue
+mkdir -p data/run
+touch data/run/bg-active-green
+date() { echo 2026-12-20T12:00:00; }
+docker() {
+  echo "docker $*" >> calls
+  case "$1" in
+    inspect)
+      case "$4" in
+        vm2api-green) printf '%064d:\n' 1 ;;
+        vm2api-blue) printf '%064d:%s\n' 2 "$MODE" ;;
+        *) return 1 ;;
+      esac ;;
+    restart) [[ -f data/run/bg-active-green && ! -e data/run/bg-active-blue ]] || exit 8 ;;
+  esac
+}
+abort() { exit 7; }
+dc() { :; }
+wait_log() { [[ $1 == vm2api-green || $FAIL == no ]]; }
+hap_set() { :; }
+hap_save() { :; }
+''' + steps + '\nfinish green blue\n'
+        with tempfile.TemporaryDirectory() as root:
+            result = subprocess.run(
+                ['bash', '-s'], input=script, cwd=root, capture_output=True,
+                text=True, encoding='utf-8', timeout=15, env={
+                    'PATH': os.environ['PATH'], 'BG_PROJECT_DIR': '.', 'BG_STATE_DIR': '.',
+                    'MODE': mode, 'FAIL': 'yes' if fail_activation else 'no',
+                },
+            )
+            calls = (Path(root) / 'calls').read_text().splitlines()
+            markers = [p.name for p in (Path(root) / 'data/run').glob('bg-active-*')]
+            return result, calls, markers
+
+    def test_control_signals_preserve_restart_policy(self):
+        for mode in ('', 'private'):
+            with self.subTest(mode=mode):
+                result, calls, markers = self.handover(mode)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(markers, ['bg-active-blue'])
+                self.assertFalse(any(c.startswith('docker kill') for c in calls))
+                self.assertEqual([c for c in calls if c.startswith('docker exec')], [
+                    f'docker exec {cid:064d} /bin/sh -c kill "-$1" 1 sh {sig}'
+                    for cid, sig in [(1, '0'), (2, '0'), (1, 'USR1'), (2, 'USR2'), (2, 'HUP')]])
+
+    def test_shared_pid_namespace_aborts_before_handover(self):
+        for mode in ('host', 'container:other'):
+            result, calls, markers = self.handover(mode)
+            self.assertEqual(result.returncode, 7, result.stderr)
+            self.assertEqual([c for c in calls if c.startswith('docker exec')],
+                             [f'docker exec {1:064d} /bin/sh -c kill "-$1" 1 sh 0'])
+            self.assertEqual(markers, ['bg-active-green'])
+
+    def test_failed_activation_restores_old_leader_marker(self):
+        result, calls, markers = self.handover(fail_activation=True)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(markers, ['bg-active-green'])
+        self.assertEqual(calls[-1], 'docker restart -t 100 vm2api-green')
 
 
 class CutoverTests(unittest.TestCase):
