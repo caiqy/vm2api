@@ -768,18 +768,37 @@ impl ApiKeysRepo {
 
     /// Include bindings for image lists and for single-key scope checks in one MVCC snapshot.
     pub async fn panel_keys(&self, id: Option<&str>) -> Result<Vec<(ApiKeyRecord, Vec<String>)>> {
+        let start = std::time::Instant::now();
         let c = self.store.db().hot().await?;
-        c.query(
+        let acquired = std::time::Instant::now();
+        let rows = c.query(
             "SELECT k.*, ARRAY(SELECT b.pool_id FROM api_key_pool_bindings b
                     WHERE (k.key_mode='image_only' OR $1::text IS NOT NULL) AND b.api_key_id=k.id ORDER BY b.pool_id)
                     AS image_pools FROM api_keys k WHERE k.deleted_at IS NULL
                     AND ($1::text IS NULL OR k.id=$1) ORDER BY k.created_at",
             &[&id],
         )
-        .await?
-        .iter()
-        .map(|r| Ok((ApiKeyRecord::from_row(r)?, r.try_get("image_pools")?)))
-        .collect()
+        .await?;
+        let fetched = std::time::Instant::now();
+        // Buffered rows own their data. Return the hot connection before decoding the list.
+        drop(c);
+        let projection = std::time::Instant::now();
+        let result: Result<Vec<_>> = rows
+            .iter()
+            .map(|r| Ok((ApiKeyRecord::from_row(r)?, r.try_get("image_pools")?)))
+            .collect();
+        tracing::debug!(
+            target: "panel_read",
+            operation = "panel_keys",
+            single = id.is_some(),
+            rows = rows.len(),
+            pool_us = (acquired - start).as_micros() as u64,
+            query_us = (fetched - acquired).as_micros() as u64,
+            projection_us = projection.elapsed().as_micros() as u64,
+            projection_ok = result.is_ok(),
+            "panel read phases"
+        );
+        result
     }
 
     pub async fn disable_image_key(&self, id: &str) -> Result<Option<ApiKeyRecord>> {
@@ -1402,6 +1421,30 @@ impl ApiKeysRepo {
     pub async fn remove_with_version(&self, id: &str, version: Option<&str>) -> Result<bool> {
         let mut c = self.store.db().write().await?;
         let tx = c.transaction().await?;
+        // Serialize deletes before two callers can both try to upgrade KEY SHARE.
+        tx.execute(
+            "SELECT pg_advisory_xact_lock(hashtext('vm2api:key_delete'), hashtext(id))
+             FROM api_keys WHERE id=$1 AND key_mode='standard'",
+            &[&id],
+        )
+        .await?;
+        // KEY SHARE blocks reserve_pg's FOR UPDATE but lets billing finish its
+        // counter update while holding a reservation. Use a fresh snapshot after
+        // the lock wait to include any reservation that just committed.
+        if tx
+            .query_opt(
+                "SELECT 1 FROM api_keys WHERE id=$1 AND key_mode='standard' FOR KEY SHARE",
+                &[&id],
+            )
+            .await?
+            .is_some()
+        {
+            tx.execute(
+                "DELETE FROM request_quota_holds WHERE api_key_id=$1",
+                &[&id],
+            )
+            .await?;
+        }
         let Some(row) = tx
             .query_opt("SELECT * FROM api_keys WHERE id=$1 FOR UPDATE", &[&id])
             .await?

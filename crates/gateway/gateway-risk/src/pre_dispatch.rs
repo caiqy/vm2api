@@ -1,3 +1,4 @@
+mod review_prefix;
 use crate::auto_backfill::{
     AutoBackfillEngine, RefusalLearnEvent, auto_backfill_enabled, extract_refusal_learning_slices,
     principal_hash_hex,
@@ -744,6 +745,10 @@ pub trait PreDispatchGate: Send + Sync {
     /// Whether the fused `vm2-admission`/`vm2-review`/`vm2-gate`/`vm2-risk` engine is active.
     fn has_vm2_engine(&self) -> bool {
         false
+    }
+
+    fn needs_openai_flat(&self, _body: &serde_json::Value, _raw_len: usize) -> bool {
+        self.has_vm2_engine()
     }
 
     /// Evaluate with optional full-body, raw-bytes, and `gateway-ir` context for multi-protocol
@@ -2742,13 +2747,9 @@ fn truncate_utf8_bytes_safe(text: &str, max_bytes: usize) -> &str {
     if text.len() <= max_bytes {
         return text;
     }
-    let mut end = 0usize;
-    for (idx, ch) in text.char_indices() {
-        let next = idx + ch.len_utf8();
-        if next > max_bytes {
-            break;
-        }
-        end = next;
+    let mut end = max_bytes;
+    while !text.is_char_boundary(end) {
+        end -= 1;
     }
     &text[..end]
 }
@@ -2872,8 +2873,13 @@ fn extract_tier2_hard_rules_text(
         return truncate_utf8_bytes_safe(&input.messages_tail_text, TIER2_HARD_RULES_MAX_BYTES)
             .to_owned();
     }
-    let joined = sections.join("\n\n");
-    truncate_utf8_bytes_safe(&joined, TIER2_HARD_RULES_MAX_BYTES).to_owned()
+    let mut joined = if sections.len() == 1 {
+        sections.remove(0)
+    } else {
+        sections.join("\n\n")
+    };
+    joined.truncate(truncate_utf8_bytes_safe(&joined, TIER2_HARD_RULES_MAX_BYTES).len());
+    joined
 }
 
 fn resolve_jev_borderline_downgrade(
@@ -3005,6 +3011,39 @@ impl UnifiedPreDispatchGate {
         let panel_diagnostics = body_ctx.is_some_and(|c| c.panel_diagnostics);
         let routing_raw = body_ctx.and_then(|c| c.routing_raw);
 
+        // Keep identity and duplicate protection tied to the complete request.
+        // Every content check, including fallback text and the OpenAI bridge,
+        // must see the same bounded prefix.
+        let original_input = input;
+        let original_body = body_ctx.and_then(|c| c.inbound_json);
+        let prefix = body_ctx.and_then(|ctx| {
+            if ctx
+                .raw_body
+                .is_some_and(|raw| raw.len() < review_prefix::LIMIT)
+            {
+                return None;
+            }
+            review_prefix::limited(ctx.inbound_json?)
+        });
+        let review_ctx = prefix
+            .as_ref()
+            .zip(body_ctx)
+            .map(|(body, ctx)| PreDispatchBodyContext {
+                inbound_json: Some(body),
+                normalized_flat: None,
+                ..*ctx
+            });
+        let review_input = prefix.as_ref().map(|body| {
+            let text = refusal_user_text(body);
+            PreDispatchInput {
+                messages_tail_text: text.clone().unwrap_or_default(),
+                refusal_text: text,
+                ..input.clone()
+            }
+        });
+        let input = review_input.as_ref().unwrap_or(input);
+        let body_ctx = review_ctx.as_ref().or(body_ctx);
+        tracing::debug!(target: "gateway_dispatch::review_prefix", request_id = %input.request_id, clipped = prefix.is_some());
         if let Some(denied) = self.admission_block(input, &snapshot.settings) {
             return Ok(denied);
         }
@@ -3047,7 +3086,7 @@ impl UnifiedPreDispatchGate {
                 .and_then(|tp| tp.get("group_type"))
                 .and_then(|v| v.as_str())
                 .is_some_and(|g| g.trim().eq_ignore_ascii_case("gemini"));
-        let principal = build_risk_principal(input);
+        let principal = build_risk_principal(original_input);
 
         if is_gemini_scope && session_block_enabled && gemini_429_block_enabled {
             if let Some(_gem_ban) = self.lookup_gemini_429_session_ban(&principal, now_ms) {
@@ -3316,6 +3355,7 @@ impl UnifiedPreDispatchGate {
 
         if hard_policy.hard_rules_enabled && !input.is_auto_mode_classifier {
             let tier2_text = extract_tier2_hard_rules_text(input, body_ctx);
+            tracing::debug!(target: "gateway_dispatch::tier2_text", request_id = %input.request_id);
 
             // ④ RPM 60s sliding window limit
             if let Err(rej) = self
@@ -3345,6 +3385,7 @@ impl UnifiedPreDispatchGate {
             }
 
             // ③ Malicious: blocked tools + system prompt rewrite
+            tracing::debug!(target: "gateway_dispatch::tier2_traffic", request_id = %input.request_id);
             if hard_policy.is_malicious_active() {
                 if let Some((_tool_name, tool_msg)) =
                     detect_blocked_risk_tool(&input.headers, &snapshot.settings)
@@ -3380,6 +3421,7 @@ impl UnifiedPreDispatchGate {
             }
 
             // ② NSFW & ③ Malicious content hard rules (jailbreak, malware, crack)
+            tracing::debug!(target: "gateway_dispatch::tier2_rewrite", request_id = %input.request_id);
             if hard_policy.is_nsfw_active() || hard_policy.is_malicious_active() {
                 if let Some(hit) = match_hard_policy_scoped(
                     &tier2_text,
@@ -3432,6 +3474,7 @@ impl UnifiedPreDispatchGate {
             }
 
             // ① Distill rules (skipped for verified official/zero requests when `vm2_engine` handles `skip_official`)
+            tracing::debug!(target: "gateway_dispatch::tier2_match", request_id = %input.request_id);
             let skip_standalone_distill = self.vm2_engine.is_some()
                 && body_ctx.is_some_and(|c| c.official_client || c.zero_inject);
             if hard_policy.is_distill_active() && !skip_standalone_distill {
@@ -3458,16 +3501,17 @@ impl UnifiedPreDispatchGate {
             // multi-step tool loops (`tool_use`/`tool_result`, `function_call`/`function_call_output`,
             // `previous_response_id`, Gemini `functionResponse`), multi-turn history growth, and
             // distinct multimodal attachments never collide on the initial user prompt.
+            tracing::debug!(target: "gateway_dispatch::tier2_distill", request_id = %input.request_id);
             if !is_master_key {
-                let dup_fallback = input
+                let dup_fallback = original_input
                     .refusal_text
                     .as_deref()
                     .filter(|s| !s.trim().is_empty())
-                    .unwrap_or(&input.messages_tail_text);
+                    .unwrap_or(&original_input.messages_tail_text);
                 if let Err(rej) = self.traffic_guard.check_duplicate_request_at(
                     &principal,
                     &input.model,
-                    body_ctx.and_then(|c| c.inbound_json),
+                    original_body,
                     dup_fallback,
                     &hard_policy,
                     now_u64,
@@ -3480,6 +3524,7 @@ impl UnifiedPreDispatchGate {
                 }
             }
 
+            tracing::debug!(target: "gateway_dispatch::tier2_dup", request_id = %input.request_id);
             // ⑦ Option A Stage 4 auto-synthesized Tier-2 dynamic rules (`O(N)` Aho-Corasick)
             if let Some(hit) = self.auto_backfill.evaluate_tier2_dynamic_rules(
                 &tier2_text,
@@ -3756,6 +3801,13 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
 
     fn has_vm2_engine(&self) -> bool {
         self.vm2_engine.is_some()
+    }
+
+    fn needs_openai_flat(&self, body: &serde_json::Value, raw_len: usize) -> bool {
+        // evaluate_inner deliberately drops the full IR for a clipped review.
+        // Use the same Unicode projection, never a byte-length approximation.
+        self.has_vm2_engine()
+            && (raw_len < review_prefix::LIMIT || !review_prefix::would_clip(body))
     }
 
     fn evaluate_admission(&self, input: &PreDispatchInput<'_>) -> Option<PreDispatchDecision> {

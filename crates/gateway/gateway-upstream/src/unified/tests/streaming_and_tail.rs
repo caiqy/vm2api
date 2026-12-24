@@ -80,6 +80,48 @@ fn ingress_deadline_uses_full_body_and_keeps_wire_errors() {
     assert!(bad.into_parts().1.is_err());
 }
 
+#[test]
+fn committed_stream_releases_wire_bytes_and_keeps_billing_input() {
+    // Static Bytes are never unique. Model the owned wire buffer from HTTP.
+    let raw_body = Bytes::copy_from_slice(
+        br#"{"model":"claude-sonnet-4-6","stream":true,"max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#,
+    );
+    let ctx = UnifiedRequestContext {
+        request_id: "stream-release".into(),
+        method: "POST".into(),
+        path: "/v1/messages".into(),
+        endpoint_kind: InboundEndpointKind::AnthropicMessages,
+        headers: HeaderMap::new(),
+        raw_body,
+        api_key: ApiKeyAuthRecord {
+            id: "stream-key".into(),
+            ..Default::default()
+        },
+        client_ip: None,
+        device_id: None,
+        enabled_platforms: EnabledTargetPlatforms::all(),
+    };
+    let parsed = ParsedInbound::from_raw(
+        ctx.endpoint_kind.clone(),
+        ctx.raw_body.clone(),
+        &ctx.headers,
+    )
+    .unwrap();
+    let flat = parsed.normalized(&ctx.headers).unwrap();
+    let weak = Arc::downgrade(&flat);
+    drop(flat);
+    let task = ctx.committed_stream_context();
+    let inbound = parsed.raw_json_arc().unwrap();
+    assert_eq!(task.api_key.id, ctx.api_key.id);
+    assert_eq!(task.request_id, ctx.request_id);
+    assert!(task.raw_body.is_empty());
+    assert!(!ctx.raw_body.is_unique());
+    drop(parsed);
+    assert!(weak.upgrade().is_none());
+    assert!(ctx.raw_body.is_unique());
+    assert_eq!(inbound["messages"][0]["content"], "hi");
+}
+
 pub(super) async fn responses_hosted_tools_commit_on_progress_before_any_flat_output() {
     // One frame, then EOF. Reading again would fail as a truncated stream.
     for frame in [
@@ -1591,10 +1633,9 @@ pub(super) fn resolve_effective_prompt_mask_enabled_precedence_and_exemptions() 
         "craggemini_usage_passthrough_presets": {"zero":true, "official_full":false}
     }});
     let mut slot = SlotContext::new(TargetChannel::GeminiCrag, "google-mask");
-    let enabled = |slot: &SlotContext, mode, vm, agy, routing: &Value| {
+    let enabled = |slot: &SlotContext, mode, vm, routing: &Value| {
         request_prep::resolve_effective_gemini_prompt_mask_enabled(
             slot,
-            agy,
             &ResolvedPromptPolicy {
                 prompt_mask_mode: mode,
                 ..policy.clone()
@@ -1608,20 +1649,20 @@ pub(super) fn resolve_effective_prompt_mask_enabled_precedence_and_exemptions() 
         slot.channel = channel;
         slot.official_passthrough = false;
         slot.persona_preset = Some("official_full".into());
-        assert!(!enabled(&slot, Inherit, None, false, &google));
-        assert!(enabled(&slot, Inherit, Some(&vm_on), false, &google));
-        assert!(!enabled(&slot, Off, Some(&vm_on), false, &google));
+        assert!(!enabled(&slot, Inherit, None, &google));
+        assert!(enabled(&slot, Inherit, Some(&vm_on), &google));
+        assert!(!enabled(&slot, Off, Some(&vm_on), &google));
         slot.persona_preset = Some("zero_inject".into());
-        assert!(!enabled(&slot, Inherit, None, false, &json!({})));
-        assert!(enabled(&slot, Inherit, None, false, &google));
-        assert!(!enabled(&slot, Inherit, Some(&vm_off), false, &google));
-        assert!(enabled(&slot, On, Some(&vm_off), false, &google));
+        assert!(!enabled(&slot, Inherit, None, &json!({})));
+        assert!(enabled(&slot, Inherit, None, &google));
+        assert!(!enabled(&slot, Inherit, Some(&vm_off), &google));
+        assert!(enabled(&slot, On, Some(&vm_off), &google));
         slot.official_passthrough = true;
-        assert!(!enabled(&slot, On, Some(&vm_on), true, &google));
-        assert!(enabled(&slot, Inherit, None, false, &google));
+        assert!(enabled(&slot, On, Some(&vm_on), &google));
+        assert!(enabled(&slot, Inherit, None, &google));
     }
     slot.channel = TargetChannel::ApiDirect(WireProtocol::Gemini);
-    assert!(!enabled(&slot, On, Some(&vm_on), false, &google));
+    assert!(!enabled(&slot, On, Some(&vm_on), &google));
 
     // Official CC / aux / effective passthrough are always exempt even when pool says On.
     assert!(!resolve_effective_prompt_mask_enabled(

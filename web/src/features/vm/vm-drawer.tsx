@@ -6,7 +6,7 @@ import { ChevronDown, ChevronUp, ExternalLink } from 'lucide-react'
 import { toast } from 'sonner'
 import {
   credEndpointLabel,
-  credentialRegistrationOf,
+  credEndpointOf,
   credTypeLabel,
   credTypeOf,
 } from '@/lib/cred-type'
@@ -98,6 +98,7 @@ import { slotMenuGroups } from './vm-action-menu'
 import { useVmActions } from './vm-actions-context'
 import {
   allowedAction,
+  degradationOnly,
   quotaLevel,
   quotaReading,
   shortWait,
@@ -106,11 +107,13 @@ import {
 } from './vm-brief-model'
 import {
   HealthPulse,
+  KernelTag,
   LeftTrack,
   RATE_FG,
   SlotActionButton,
   StateMark,
   TierBadge,
+  UsageLegend,
   type OpenSlot,
   type SlotSection,
 } from './vm-brief-parts'
@@ -377,7 +380,7 @@ function WindowRow({ w, now }: { w: WindowReadout; now: number }) {
         )}
       </div>
       <div className='bar'>
-        <LeftTrack left={left} />
+        <LeftTrack left={left} week={w.key === '7d'} />
         {left != null && t.elapsedPct != null ? (
           <em
             style={{ left: `${100 - t.elapsedPct}%` }}
@@ -470,6 +473,7 @@ function QuotaSection({ vm, now }: { vm: Vm; now: number }) {
           {windows.map((w) => (
             <WindowRow key={w.key} w={w} now={now} />
           ))}
+          {windows.length ? <UsageLegend /> : null}
           {quota.weeklyOnly ? (
             <p className='ve-note mt-1'>仅周额度：该账号没有 5H 窗口。</p>
           ) : null}
@@ -1050,11 +1054,15 @@ function AccountSection({ vm, now }: { vm: Vm; now: number }) {
               {type === 'none'
                 ? '无凭证'
                 : [
-                    ...new Set([
-                      credEndpointLabel(credentialRegistrationOf(vm)),
-                      type === 'apikey' ? 'API Key' : credTypeLabel(type),
-                    ]),
-                  ].join(' · ')}
+                    credEndpointLabel(credEndpointOf(vm)),
+                    type === 'apikey'
+                      ? 'API Key'
+                      : type === 'oauth'
+                        ? null
+                        : credTypeLabel(type),
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')}
             </Item>
             <Item label='令牌'>
               Access {vm.has_token ? '已写入' : '-'} · Refresh{' '}
@@ -1195,7 +1203,9 @@ export function VmDrawerHead({
   const canRecover = !readOnly && (perms.power || perms.admin)
   const code = slotCodeOf(vm)
   const detail =
-    state === 'normal' || vm.gemini ? '' : restrictionCopy(vm).trim()
+    state === 'normal' || vm.gemini || degradationOnly(vm)
+      ? ''
+      : restrictionCopy(vm).trim()
   return (
     <>
       <div className='mt-1.5 flex flex-wrap items-center gap-1.5 text-[12.5px] text-muted-foreground'>
@@ -1229,6 +1239,7 @@ export function VmDrawerHead({
             <small>{detail}</small>
           ) : null}
         </span>
+        <KernelTag vm={vm} />
         {action.kind === 'switch' || action.kind === 'occupancy' ? null : (
           <SlotActionButton vm={vm} action={action} onOpen={onOpen} />
         )}

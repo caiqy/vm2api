@@ -1,14 +1,16 @@
-//! One Redis decision for ordinary dual-limited HTTP ingress.
+//! One Redis decision for RPM and the configured concurrency scopes.
 //! No execution slot or PG quota is granted here.
-use super::concurrency_rpm::release_redis_slot;
 use super::{
-    ApiKeyAuthRecord, ConcurrencyPermit, GatewayAuthStore, GatewayCache, RpmCheckResult,
-    RpmReservation, StoreError, request_quota,
+    ApiKeyAuthRecord, ConcurrencyPermit, GatewayAuthStore, RpmCheckResult, RpmReservation,
+    StoreError, request_quota, slot_lease::SlotLease,
 };
 use crate::models::RpmChargeBackend;
 use std::{
     future::{Future, poll_fn},
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, LazyLock, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     task::{Context, Wake, Waker},
     time::{Duration, Instant},
 };
@@ -17,72 +19,69 @@ use std::{
 // Status 2 spends RPM once, leaving the existing bounded slot wait and refund
 // logic responsible for a busy key or owner. Neither scope is partially held.
 const ADMIT: &str = r#"
-local now = tonumber(redis.call('TIME')[1])
+local clock = redis.call('TIME')
+local now = tonumber(clock[1])
 local function reply(status, count, clear)
-  return {status, count, now, clear}
+  return {status, count, now, clear, tonumber(clock[2])}
 end
-if math.floor(now / 60) ~= tonumber(ARGV[1]) then return reply(-1,0,0) end
-local rpm = tonumber(redis.call('GET', KEYS[1]) or '0')
+-- A queued command can cross a minute. Both possible keys are declared
+-- by the caller. Larger clock skew still returns before any writes.
+local delta = math.floor(now / 60) - tonumber(ARGV[1])
+if delta ~= 0 and delta ~= 1 then return reply(-1,0,0) end
+local rpm_key = delta == 0 and KEYS[1] or KEYS[#KEYS]
+local rpm = tonumber(redis.call('GET', rpm_key) or '0')
 if rpm >= tonumber(ARGV[2]) then return reply(0,rpm,0) end
 local ttl = tonumber(ARGV[3])
 local function available(i)
   redis.call('ZREMRANGEBYSCORE', KEYS[i], '-inf', now-ttl)
   return redis.call('ZCARD', KEYS[i]) < tonumber(ARGV[i+2])
 end
-local room = available(2) and available(3)
-local clear = 1 - redis.call('EXISTS', KEYS[5])
-local count = redis.call('INCR', KEYS[1])
-redis.call('EXPIRE', KEYS[1], 120)
-if not room then return reply(2,count,0) end
-for i = 2,3 do
-  redis.call('ZADD', KEYS[i], now, ARGV[6])
-  redis.call('EXPIRE', KEYS[i], ttl+60)
-  redis.call('SADD', KEYS[4], ARGV[i+5])
+-- RPM bucket, one or two slots, active index, quota hint, next bucket.
+local last_slot = #KEYS - 3
+local room = available(2) and (last_slot == 2 or available(3))
+local clear = 1 - redis.call('EXISTS', KEYS[#KEYS-1])
+local count = redis.call('INCR', rpm_key)
+-- All writers share a server-minute bucket. Keep at least 120 seconds
+-- after its last possible charge without journalling an expiry per request.
+if redis.call('TTL',rpm_key) < 120 then
+  redis.call('EXPIRE',rpm_key,180 - now % 60)
 end
+if not room then return reply(2,count,0) end
+for i = 2,last_slot do
+  redis.call('ZADD', KEYS[i], now, ARGV[6])
+  -- ZSET scores, not container TTLs, fence individual leases. Coalesce
+  -- expiry writes without shortening the existing ttl+60 safety margin.
+  if redis.call('TTL',KEYS[i]) < ttl+61 then
+    redis.call('EXPIRE', KEYS[i], ttl+90)
+  end
+end
+redis.call('SADD', KEYS[#KEYS-2], unpack(ARGV,7))
 return reply(1,count,clear)
 "#;
 
-const RELEASE: &str = r#"
-for i = 1,2 do
-  redis.call('ZREM', KEYS[i], ARGV[1])
-  if redis.call('ZCARD', KEYS[i]) == 0 then
-    redis.call('SREM', KEYS[3], ARGV[i+1])
-  end
-end
-return 1
-"#;
+// The first EVAL primes Redis without a separate SCRIPT LOAD. This flag
+// is only a transport hint: a replacement server may have an empty cache.
+pub(super) static ADMIT_SCRIPT: LazyLock<redis::Script> =
+    LazyLock::new(|| redis::Script::new(ADMIT));
+static ADMIT_WARM: AtomicBool = AtomicBool::new(false);
+type AdmissionReply = (i32, u32, u64, i32, u64);
 
-struct PendingPair {
-    cache: Arc<GatewayCache>,
-    conn: Option<redis::aio::ConnectionManager>,
-    runtime: tokio::runtime::Handle,
-    token: String,
-    keys: [String; 2],
-    scopes: [String; 2],
-    active: String,
-}
-
-impl Drop for PendingPair {
-    fn drop(&mut self) {
-        let Some(conn) = self.conn.take() else {
-            return;
-        };
-        let mut cmd = redis::cmd("EVAL");
-        cmd.arg(RELEASE)
-            .arg(3)
-            .arg(&self.keys[..])
-            .arg(&self.active)
-            .arg(&self.token)
-            .arg(&self.scopes[..]);
-        let cache = Arc::clone(&self.cache);
-        // A response body can be dropped on a thread outside the runtime.
-        self.runtime.spawn(async move {
-            release_redis_slot(&cache, || async {
-                cmd.query_async(&mut conn.clone()).await
-            })
-            .await;
-        });
+pub(super) async fn admission_command(
+    conn: &mut redis::aio::ConnectionManager,
+    build: impl Fn(bool) -> redis::Cmd,
+    missed: &mut bool,
+) -> redis::RedisResult<AdmissionReply> {
+    if ADMIT_WARM.load(Ordering::Relaxed) {
+        match build(true).query_async(conn).await {
+            // NOSCRIPT proves no Lua code ran. Never repeat an ambiguous
+            // timeout, connection failure, or an error from inside the script.
+            Err(e) if e.kind() == redis::ErrorKind::NoScriptError => *missed = true,
+            result => return result,
+        }
     }
+    let decision = build(false).query_async(conn).await?;
+    ADMIT_WARM.store(true, Ordering::Relaxed);
+    Ok(decision)
 }
 
 // This measures wake-to-repoll on the requesting task. The Redis driver runs
@@ -143,35 +142,78 @@ impl GatewayAuthStore {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let route = owner
-            .filter(|_| limit > 0 && !key.id.is_empty() && key_max > 0 && user_max > 0)
-            .and_then(|uid| self.cache.state_redis_connection().map(|c| (uid, c)));
-        let Some((uid, mut conn)) = route else {
+        let owner = owner.filter(|_| user_max > 0);
+        let route = (limit > 0 && !key.id.is_empty() && (key_max > 0 || owner.is_some()))
+            .then(|| self.cache.state_redis_connection())
+            .flatten();
+        let Some(conn) = route else {
             return Ok((
                 self.check_and_incr_rpm_impl(&key.id, limit, now_ms).await?,
                 None,
             ));
         };
-        let scopes = [format!("key:{}", key.id), format!("user:{uid}")];
+        match owner {
+            Some(uid) if key_max > 0 => {
+                self.admit_scopes(
+                    key,
+                    now_ms,
+                    request_id,
+                    conn,
+                    [format!("key:{}", key.id), format!("user:{uid}")],
+                    [key_max, user_max],
+                )
+                .await
+            }
+            Some(uid) => {
+                self.admit_scopes(
+                    key,
+                    now_ms,
+                    request_id,
+                    conn,
+                    [format!("user:{uid}")],
+                    [user_max, 0],
+                )
+                .await
+            }
+            None => {
+                self.admit_scopes(
+                    key,
+                    now_ms,
+                    request_id,
+                    conn,
+                    [format!("key:{}", key.id)],
+                    [key_max, 0],
+                )
+                .await
+            }
+        }
+    }
+
+    async fn admit_scopes<const N: usize>(
+        &self,
+        key: &ApiKeyAuthRecord,
+        now_ms: u64,
+        request_id: &str,
+        mut conn: redis::aio::ConnectionManager,
+        scopes: [String; N],
+        limits: [u32; 2],
+    ) -> Result<(RpmCheckResult, Option<ConcurrencyPermit>), StoreError> {
+        let limit = key.effective_rpm();
         let token = uuid::Uuid::new_v4().simple().to_string();
-        let mut guard = PendingPair {
-            cache: self.cache.clone(),
-            conn: Some(conn.clone()),
-            runtime: tokio::runtime::Handle::try_current()
-                .map_err(|_| StoreError::Redis("ingress requires Tokio".into()))?,
-            token: token.clone(),
-            keys: scopes
-                .each_ref()
-                .map(|scope| self.cache.redis_key(&format!("conc:slot:{scope}"))),
-            active: self.cache.redis_key("conc:active:scopes"),
-            scopes,
-        };
+        let runtime = tokio::runtime::Handle::try_current()
+            .map_err(|_| StoreError::Redis("ingress requires Tokio".into()))?;
+        let mut guard = SlotLease::pending(&self.cache, conn.clone(), &token, scopes, runtime);
         let marker = request_quota::hint(&self.cache, &key.id);
         let mut bucket = now_ms / 60000;
         for attempt in 0..3 {
-            let mut cmd = redis::cmd("EVAL");
-            cmd.arg(ADMIT)
-                .arg(5)
+            let build = |cached| {
+                let mut cmd = redis::cmd(if cached { "EVALSHA" } else { "EVAL" });
+                cmd.arg(if cached {
+                    ADMIT_SCRIPT.get_hash()
+                } else {
+                    ADMIT
+                })
+                .arg(N + 4)
                 .arg(
                     self.cache
                         .redis_key(&format!("rpm:key:{}:{bucket}", key.id)),
@@ -179,23 +221,39 @@ impl GatewayAuthStore {
                 .arg(&guard.keys[..])
                 .arg(&guard.active)
                 .arg(&marker)
+                .arg(
+                    self.cache
+                        .redis_key(&format!("rpm:key:{}:{}", key.id, bucket + 1)),
+                )
                 .arg(bucket)
                 .arg(limit)
                 .arg(self.slot_ttl_sec)
-                .arg(key_max)
-                .arg(user_max)
+                .arg(limits[0])
+                .arg(limits[1])
                 .arg(&token)
                 .arg(&guard.scopes[..]);
+                cmd
+            };
+            let mut missed = false;
             let op = self
                 .cache
-                .state_redis_op(cmd.query_async::<(i32, u32, u64, i32)>(&mut conn));
+                .state_redis_op(admission_command(&mut conn, build, &mut missed));
             // Redis TIME can be frozen during a script. Sample server-side
             // commandstats outside the client request for isolated diagnostics.
             let response = if tracing::enabled!(target:"gateway_dispatch::admission",tracing::Level::DEBUG)
             {
                 let start = Instant::now();
+                let wall = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok();
                 let (res, wait, runnable, polling) = measured(op).await;
-                tracing::debug!(target:"gateway_dispatch::admission",%request_id,attempt,
+                // Only meaningful on a shared clock. Preserve signed skew so
+                // off-host observations cannot silently look like zero latency.
+                let to_script_us = res
+                    .zip(wall)
+                    .map(|(r, t)| (r.2 * 1_000_000 + r.4) as i64 - t.as_micros() as i64);
+                tracing::debug!(target:"gateway_dispatch::admission",%request_id,attempt,script_miss=missed,
+                    to_script_us,
                     elapsed_us=start.elapsed().as_micros() as u64,
                     wait_us=wait.as_micros() as u64,runnable_us=runnable.as_micros() as u64,
                     poll_us=polling.as_micros() as u64,
@@ -204,8 +262,8 @@ impl GatewayAuthStore {
             } else {
                 op.await
             };
-            let Some((status, count, now, clear)) = response else {
-                // Redis may have charged RPM and acquired both slots. Keep PendingPair
+            let Some((status, count, now, clear, _)) = response else {
+                // Redis may have charged RPM and acquired both slots. Keep SlotLease
                 // armed and count locally without replaying or refunding the Redis charge.
                 return Ok((self.check_and_incr_local_rpm(&key.id, limit, now_ms), None));
             };
@@ -213,9 +271,11 @@ impl GatewayAuthStore {
                 bucket = now / 60;
                 continue;
             }
-            if !matches!(status, 0..=2) || now / 60 != bucket {
+            if !matches!(status, 0..=2) || !(bucket..=bucket + 1).contains(&(now / 60)) {
                 return Err(StoreError::Redis("invalid ingress decision".into()));
             }
+            // Refund and reset must use the actual bucket selected by Redis.
+            bucket = now / 60;
             let allowed = status != 0;
             let reset = (bucket + 1) * 60;
             let rpm = RpmCheckResult {
@@ -235,15 +295,16 @@ impl GatewayAuthStore {
                 }),
             };
             if status != 1 {
-                guard.conn = None;
+                guard.disarm();
                 return Ok((rpm, None));
             }
+            guard.activate(self.slot_ttl_sec);
             let mut permit =
                 ConcurrencyPermit::new(key.id.clone(), token, Some(Box::new(move || drop(guard))));
             permit.quota_hint_clear = clear == 1;
             return Ok((rpm, Some(permit)));
         }
-        guard.conn = None;
+        guard.disarm();
         Err(StoreError::Redis(
             "RPM window could not be confirmed".into(),
         ))

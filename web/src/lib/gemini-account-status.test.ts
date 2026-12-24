@@ -129,6 +129,18 @@ describe('Gemini account presentation', () => {
     ).not.toContain('地区')
   })
 
+  it('shows the Chinese label for a reauth reason code and keeps unknown codes raw', () => {
+    const status = geminiAccountStatus({
+      ...candidate,
+      availability_state: 'unavailable',
+      unschedulable_reason: 'gemini_oauth_required',
+      account_health: { status: 'reauth_required', reason: 'NEW_CODE' },
+    })
+    expect(status.tone.text).toBe('需重新登录')
+    expect(status.blocker).toBe('Google 登录状态无效，需要重新授权')
+    expect(status.restrictReason).toBe('NEW_CODE')
+  })
+
   it('shows known host blockers without treating them as credential failures', () => {
     expect(
       geminiHostBlocker(candidate, {
@@ -435,7 +447,7 @@ describe('Gemini account presentation', () => {
     )
     expect(
       geminiInferenceErrorAction('gemini_native_worker_unavailable')
-    ).toContain('Gemini 维护')
+    ).toContain('设置 › Google › 宿主')
     expect(
       geminiInferenceErrorAction('gemini_authorization_unavailable')
     ).toContain('授权进程')
@@ -473,7 +485,7 @@ describe('Gemini account presentation', () => {
       })
     ).toMatchObject({
       label: expect.stringContaining('UNSUPPORTED_CLIENT'),
-      action: expect.stringContaining('设置 → Gemini 维护'),
+      action: expect.stringContaining('设置 › Google › 宿主'),
       validationUrl: null,
       advisory: false,
     })
@@ -592,7 +604,7 @@ describe('gemini_native_config_invalid status copy', () => {
       })
     ).toMatchObject({
       group: 'unavailable',
-      blocker: 'license_payload_key_mismatch',
+      blocker: 'CRAGGemini 许可与当前载荷版本不匹配',
     })
   })
 
