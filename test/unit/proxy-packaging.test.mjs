@@ -25,5 +25,5 @@ test('Dockerfiles, entrypoint, and release workflow package static musl kin-prox
   assert.match(entry, /ensure_bin kin-proxy/)
   assert.match(entry, /ensure_bin kin-egress/)
   assert.match(release, /kin-proxy-linux-amd64/)
-  assert.match(release, /kin-proxy-linux-arm64/)
+  assert.doesNotMatch(release, /kin-proxy-linux-arm64/)
 })

@@ -157,19 +157,18 @@ test('installation and release scripts do not require cc-node', () => {
   assert.doesNotMatch(installer, /cc-node/)
 })
 
-test('the release manifest job publishes amd64 tags even when the ARM64 image is missing', () => {
+test('automatic release and guest builds only publish Linux AMD64', () => {
   const release = fs.readFileSync(path.join(root, '.github/workflows/release.yml'), 'utf8')
+  const guest = fs.readFileSync(path.join(root, '.github/workflows/guest-images.yml'), 'utf8')
+  assert.doesNotMatch(release + guest, /arm64|ubuntu-24\.04-arm|--crag-arch all/i)
+  assert.match(guest, /platforms: linux\/amd64/)
+  assert.match(release, /--crag-arch amd64 --stage dist/)
   const manifest = release.slice(release.indexOf('\n  manifest:'))
-  // Gating on amd64 alone keeps `latest` and the bare version tag from freezing on an older
-  // release every time the ARM64 smoke test fails.
-  assert.ok(manifest.includes("if: ${{ !cancelled() && needs.image-amd64.result == 'success' }}"))
-  assert.ok(manifest.includes('sources=("${image}:${ref}-amd64")'))
-  assert.match(
-    manifest,
-    /if \[ "\$\{ARM64_RESULT\}" = "success" \]; then\n\s+sources\+=\("\$\{image\}:\$\{ref\}-arm64"\)\n\s+expected="amd64 arm64"/,
-  )
-  // The published list is still checked against the architectures that actually got built.
-  assert.ok(manifest.includes('missing = expected - found'))
+  assert.match(manifest, /needs: image-amd64/)
+  assert.ok(manifest.includes('targets+=(-t "${image}:latest")'))
+  assert.ok(manifest.includes('targets+=(-t "${image}:${ref}")'))
+  assert.ok(manifest.includes('"${image}:${ref}-amd64"'))
+  assert.ok(manifest.includes('== [("linux", "amd64")]'))
 })
 
 test('macOS host preparation binds the platform UUID and does not overwrite it on a different host', (t) => {
