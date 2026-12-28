@@ -396,11 +396,8 @@ impl vm2_panel::handlers::slots::process_status::ProcessProbe for DetailProbe<'_
         kernel_telemetry_apply(&self.k.project_root, self.vm, &body, self.timeout_ms).await
     }
 
-    fn telemetry_stays_off(&self) -> bool {
-        self.k
-            .host
-            .exec_deps
-            .telemetry_stays_off(self.vm, self.routing)
+    fn guest_identity(&self) -> vm2_slot::kernel_config::GuestIdentity {
+        self.k.host.exec_deps.guest_identity(self.vm, self.routing)
     }
 }
 
@@ -577,10 +574,12 @@ impl FileSlotData {
             }
             None => (None, None, None),
         };
+        let (lifecycles, billing_restarted) = lifecycles.unzip();
         let mut inputs = vm2_panel::handlers::slots::ListInputs {
             active_vm: active_vm_id(&self.project_root),
             routing: (self.routing)(),
             lifecycles,
+            billing_restarted: billing_restarted.unwrap_or_default(),
             slot_identities,
             phase_ms: phases,
             supplier_tags: self
@@ -1240,8 +1239,9 @@ pub struct PanelInputs<'a> {
     pub panel_state_slot: Arc<std::sync::OnceLock<PanelState>>,
     pub cp_routes_state: Arc<CpRoutesState>,
     pub sched_events: Arc<vm2_panel::streams::SchedulerEventHub>,
-    pub http_client: reqwest::Client,
     pub pg_notify_active: bool,
+    pub remediation_recovery:
+        Option<Arc<dyn vm2_panel::handlers::remediation::RemediationRecoveryHook>>,
 }
 
 /// The assembled panel and companion services.
@@ -1486,7 +1486,6 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
         gemini_host: gemini_inventory,
         kernel_sync: ksync.clone(),
         on_change: i.on_resync.clone(),
-        http_client: i.http_client.clone(),
     });
     p10.models = Some(Arc::new(PanelModelCatalog {
         store: i.policy_store.clone(),
@@ -1495,6 +1494,8 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
         kernel_sync: Some(ksync),
         syncs: Some(catalog_syncs),
         on_change: Some(i.on_resync.clone()),
+        engine: i.engine.clone(),
+        fleet: i.gateway_store.clone(),
     }));
     p10.accounts = Arc::new(ProcessAccountQuota {
         rt: i.p6r.clone(),
@@ -1512,6 +1513,7 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
         role: i.role.clone(),
         vm_store: i.slots.vm_store.clone(),
         routing: i.live_routing.clone(),
+        on_resync: i.on_resync.clone(),
     }));
     p10.pool_live = Arc::new(ProcessPoolLive::new(
         i.engine.clone(),
@@ -1684,6 +1686,10 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
     }));
     let state = match i.extension {
         Some(ext) => state.extension(ext),
+        None => state,
+    };
+    let state = match i.remediation_recovery {
+        Some(hook) => state.remediation_recovery(hook),
         None => state,
     }
     .build();
@@ -1906,12 +1912,7 @@ mod quota_tests {
 
     #[tokio::test]
     async fn pg_codex_slot_runtime_list_by_ids_matches_per_slot_reads() {
-        let Some(base_url) = ["VM2API_TEST_PG_URL", "TEST_PG_URL"].iter().find_map(|k| {
-            std::env::var(k)
-                .ok()
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty())
-        }) else {
+        let Some(base_url) = gateway_store::test_pg_url() else {
             eprintln!("skip: VM2API_TEST_PG_URL not set");
             return;
         };

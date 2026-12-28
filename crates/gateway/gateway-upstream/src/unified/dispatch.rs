@@ -1,4 +1,4 @@
-//! Upstream attempt dispatch (`dispatch_built_attempt`, API-direct HTTP, UDS/WS/CRAGGemini transport execution).
+//! Upstream attempt dispatch (API-direct HTTP, UDS/WS/CRAGGemini transport execution).
 
 use super::{
     AnthropicApiDirectBuilder, AnyUpstreamDecoder, ApiEndpointRecord, Arc, AttemptDraft, BTreeMap,
@@ -26,55 +26,12 @@ use super::{
     vm_accepts_caller_cwd, vm_crag_body_caps, vm_supports_count_tokens_prompt_spec,
     vm_supports_request_cache_ttl_none,
 };
+use gateway_platform::codex_oauth::CodexKeyScope;
+use gateway_proto::session_identity::{
+    extract_direct_caller_session, is_valid_previous_response_id, unwrap_ws_response_envelope,
+};
 
 impl FailoverRunner {
-    #[allow(clippy::too_many_arguments, dead_code)]
-    pub(super) async fn dispatch_built_attempt(
-        &self,
-        ctx: &UnifiedRequestContext,
-        inbound: &ParsedInbound,
-        draft: &AttemptDraft,
-        slot_ctx: &SlotContext,
-        vm_rec: Option<&gateway_store::VmRuntimeRecord>,
-        ep_rec: Option<&ApiEndpointRecord>,
-        eff_cfg: &FailoverConfig,
-        routing_raw: &Value,
-    ) -> Result<
-        (
-            StatusCode,
-            HeaderMap,
-            UnifiedRawStream,
-            AnyUpstreamDecoder,
-            DispatchedAttemptMeta,
-        ),
-        GatewayError,
-    > {
-        self.dispatch_built_attempt_with_sub_key(
-            &mut None,
-            ctx,
-            inbound,
-            draft,
-            slot_ctx,
-            vm_rec,
-            None,
-            ep_rec,
-            None,
-            eff_cfg,
-            routing_raw,
-            None,
-            false,
-            0,
-            false,
-            None,
-            &ResolvedPromptPolicy::default(),
-            None,
-            None,
-            None,
-            None,
-        )
-        .await
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn dispatch_api_direct_http(
         &self,
@@ -168,6 +125,7 @@ impl FailoverRunner {
     pub(super) async fn dispatch_built_attempt_with_sub_key(
         &self,
         hop_request_id: &mut Option<String>,
+        codex_http_fallback: &mut super::codex_ws_fallback::CodexHttpFallback,
         ctx: &UnifiedRequestContext,
         inbound: &ParsedInbound,
         draft: &AttemptDraft,
@@ -199,6 +157,7 @@ impl FailoverRunner {
         GatewayError,
     > {
         use gateway_platform::gemini_native::GeminiPromptPayload;
+        codex_http_fallback.begin_attempt();
         // The upstream can take minutes to send headers. Publish the built request's
         // identity now, then let the response refine it (notably on Gemini).
         let mut publish_session = |session: Option<&str>| {
@@ -235,8 +194,14 @@ impl FailoverRunner {
             let (fb, idle) = eff_cfg.resolve_gemini_timeouts_ms(routing_raw);
             // `timeout-scope.mjs`: long-context turns get a larger first-byte budget (never
             // below the configured value), and video turns get the 2x video weight on top.
-            let tokens =
-                crate::gemini_timeout_scope::estimate_input_tokens_from_raw(ctx.raw_body.as_ref());
+            let raw = ctx.raw_body.as_ref();
+            let tokens = if !crate::gemini_timeout_scope::needs_token_estimate(raw.len()) {
+                0
+            } else if let Some(body) = inbound.cached_json_for(raw) {
+                crate::gemini_timeout_scope::estimate_input_tokens(body)
+            } else {
+                crate::gemini_timeout_scope::estimate_input_tokens_from_raw(raw)
+            };
             let adaptive_fb =
                 crate::gemini_timeout_scope::adaptive_first_byte_timeout_ms(fb, tokens);
             (
@@ -739,6 +704,35 @@ impl FailoverRunner {
                             .filter(|s| !s.is_empty())
                     })
                     .unwrap_or("");
+                // Key isolation rewrites the caller's IDs up front; everything below then
+                // treats them exactly like IDs the client had sent itself.
+                let key_scope = CodexKeyScope::from_routing(routing_raw, ctx.api_key.id.as_str());
+                let scoped_caller = key_scope.filter(|_| !raw_codex_caller.is_empty()).map(|s| {
+                    // Without a cache key the parser reports `previous_response_id`, which
+                    // changes every turn; follow the session the client named instead.
+                    let named = Some(raw_codex_caller)
+                        .filter(|id| is_valid_previous_response_id(id))
+                        .and(inbound_val)
+                        .and_then(|body| {
+                            let (body, outer) = unwrap_ws_response_envelope(body);
+                            extract_direct_caller_session("", &HeaderMap::new(), body, outer)
+                                .or_else(|| {
+                                    extract_direct_caller_session("", &ctx.headers, body, outer)
+                                })
+                        });
+                    s.id(named.as_deref().unwrap_or(raw_codex_caller))
+                });
+                let raw_codex_caller = scoped_caller.as_deref().unwrap_or(raw_codex_caller);
+                let scoped_draft = key_scope.map(|s| {
+                    let mut scoped = draft.clone();
+                    s.draft(&mut scoped);
+                    scoped
+                });
+                let draft = scoped_draft.as_ref().unwrap_or(draft);
+                let mut codex_headers = ctx.headers.clone();
+                if let Some(s) = key_scope {
+                    s.headers(&mut codex_headers);
+                }
                 let user_agent = ctx
                     .headers
                     .get(http::header::USER_AGENT)
@@ -808,7 +802,7 @@ impl FailoverRunner {
                 // `codex_uds.rs::inject_codex_identity_options` fills per-slot
                 // `computer-profile.json` instead of stomping it with a hardcoded Debian default.
                 codex_options.ws_replay = codex_ws_replay;
-                let raw_codex_inbound_body = if draft.facts().inbound_proto
+                let mut raw_codex_inbound_body = if draft.facts().inbound_proto
                     == WireProtocol::OpenAiResponses
                     && !draft.passthrough().responses_prev_expanded
                 {
@@ -816,18 +810,24 @@ impl FailoverRunner {
                 } else {
                     None
                 };
+                if let (Some(s), Some(body)) = (key_scope, raw_codex_inbound_body.as_mut()) {
+                    s.body(body);
+                }
                 let builder = CodexOAuthBuilder::new()
                     .with_instructions_kept(instructions_kept)
                     .with_unfit_cache(Arc::clone(self.unfit_cache()))
                     .with_envelope_config(CodexKernelEnvelopeConfig {
-                        inbound_headers: ctx.headers.clone(),
+                        inbound_headers: codex_headers,
                         session_id: Some(codex_session_id.clone()),
                         request_id: Some(ctx.request_id.to_string()),
                         options: codex_options,
+                        strip_workspace_metadata: gateway_proto::is_codex_workspace_privacy_enabled(
+                            routing_raw,
+                        ),
                         raw_inbound_body: raw_codex_inbound_body,
                         ..CodexKernelEnvelopeConfig::default()
                     });
-                let mut outbound = builder.fill(draft, slot_ctx).map_err(|e| {
+                let mut payload = builder.fill_payload(draft, slot_ctx).map_err(|e| {
                     GatewayError::Proto(gateway_proto::ProtoError::InvalidRequest(e.to_string()))
                 })?;
                 // Align Node `applyCodexRebuildBody` (`handle-codex.mjs:292`): ensure Codex always
@@ -837,19 +837,28 @@ impl FailoverRunner {
                     || slot_ctx.slot_switched
                     || slot_ctx.session_purified;
                 if force_rebuild_pck
-                    || outbound
-                        .payload
+                    || payload
                         .prompt_cache_key
                         .as_deref()
                         .is_none_or(|s| s.trim().is_empty())
                 {
-                    outbound
-                        .payload
-                        .set_prompt_cache_key(Some(codex_session_id), force_rebuild_pck);
+                    payload.set_prompt_cache_key(Some(codex_session_id), force_rebuild_pck);
                 }
-                let upstream_model = outbound.payload.model.clone();
-                let mut envelope = builder.build_kernel_envelope(draft, slot_ctx, outbound.payload);
+                let upstream_model = payload.model.clone();
+                let mut envelope = builder.build_kernel_envelope(draft, slot_ctx, payload);
                 *hop_request_id = envelope.request_id.as_deref().and_then(correlation_id);
+                codex_http_fallback.apply(
+                    envelope.options.as_mut(),
+                    super::codex_ws_fallback::is_complete_request(
+                        draft.passthrough(),
+                        envelope.body.raw_passthrough.as_ref(),
+                    ),
+                    super::codex_ws_fallback::slot_ws_cooling_at(
+                        self.codex_ws_recovery(),
+                        slot_ctx.slot_id.as_str(),
+                        Instant::now(),
+                    ),
+                );
                 let outbound_session_id = session_id_for_log(
                     envelope
                         .session
@@ -951,10 +960,9 @@ impl FailoverRunner {
                     resp.status,
                     resp.headers,
                     UnifiedRawStream::CodexOrGemini(resp.body),
-                    AnyUpstreamDecoder::Responses(
-                        ResponsesUpstreamEventDecoder::default()
-                            .with_account_id(slot_ctx.account_id.clone()),
-                    ),
+                    AnyUpstreamDecoder::Responses(ResponsesUpstreamEventDecoder::for_codex(
+                        slot_ctx.account_id.clone(),
+                    )),
                     attempt_meta,
                 ))
             }
@@ -1188,8 +1196,13 @@ impl FailoverRunner {
                         &outbound,
                         Some(&gap_cfg),
                         None,
-                        Some(Duration::from_millis(gap_cfg.header_timeout_ms).min(fb_timeout)),
-                        Some(Duration::from_millis(gap_cfg.stream_idle_timeout_ms)),
+                        Some(
+                            Duration::from_millis(gap_cfg.effective_header_timeout_ms(routing_raw))
+                                .min(fb_timeout),
+                        ),
+                        Some(Duration::from_millis(
+                            gap_cfg.effective_stream_idle_timeout_ms(routing_raw),
+                        )),
                     )
                     .await?;
                 let dec = GoogleInteractionsUpstreamEventDecoder::new(upstream_model.clone())

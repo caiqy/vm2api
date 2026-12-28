@@ -221,11 +221,6 @@ impl SessionFilter {
         self.alias_bytes
     }
 
-    /// Whether current learned aliases fit within `(max_entries, max_bytes)`.
-    pub fn within_alias_limits(&self, max_entries: usize, max_bytes: usize) -> bool {
-        self.alias_entries <= max_entries && self.alias_bytes <= max_bytes
-    }
-
     fn insert_alias_unchecked(&mut self, is_client: bool, alias: &str, scope: &str) {
         let map = if is_client {
             &mut self.clients
@@ -869,13 +864,6 @@ impl Built {
             self.spec.sessions.alias_entry_count(),
             self.spec.sessions.alias_approx_bytes(),
         )
-    }
-
-    /// Whether currently loaded session aliases fit within `(max_entries, max_bytes)`.
-    pub fn session_within_limits(&self, max_entries: usize, max_bytes: usize) -> bool {
-        self.spec
-            .sessions
-            .within_alias_limits(max_entries, max_bytes)
     }
 
     /// Evaluate every SQL WHERE clause + [`Self::keep`] in-memory against an enriched raw row,
@@ -2022,12 +2010,7 @@ mod tests {
 
     #[tokio::test]
     async fn p0_usage_logs_view_refusal_evidence_and_owner_reuse_connection_under_pool_cap_4() {
-        let Some(base_url) = ["VM2API_TEST_PG_URL", "TEST_PG_URL"].iter().find_map(|k| {
-            std::env::var(k)
-                .ok()
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty())
-        }) else {
+        let Some(base_url) = gateway_store::test_pg_url() else {
             eprintln!("skip: VM2API_TEST_PG_URL not set");
             return;
         };

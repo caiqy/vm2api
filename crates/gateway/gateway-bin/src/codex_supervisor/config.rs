@@ -60,11 +60,9 @@ impl SharedCodexKernelPaths {
 
 #[derive(Clone, Debug)]
 pub struct PerSlotCodexKernelPaths {
-    pub vm_dir: PathBuf,
     pub run_dir: PathBuf,
     pub sock_path: PathBuf,
     pub cfg_path: PathBuf,
-    pub limit_path: PathBuf,
     pub bin_marker_path: PathBuf,
     pub token_path: PathBuf,
     pub cred_path: PathBuf,
@@ -79,13 +77,11 @@ impl PerSlotCodexKernelPaths {
         Self {
             sock_path: run_dir.join("codex-kernel.sock"),
             cfg_path: run_dir.join("codex-kernel.json"),
-            limit_path: run_dir.join("codex-kernel.limit"),
             bin_marker_path: run_dir.join("codex-kernel.bin"),
             token_path: run_dir.join("internal.token"),
             cred_path: vm_dir.join("codex-credentials.json"),
             installation_id_path: run_dir.join("codex-installation-id"),
             log_path: run_dir.join("codex-kernel.log"),
-            vm_dir,
             run_dir,
         }
     }
@@ -241,37 +237,7 @@ pub(super) fn max_request_bytes_for_routing(routing: &Value) -> u64 {
 }
 
 pub(super) fn codex_upstream_transport(routing: &Value) -> &'static str {
-    let root = routing
-        .get("routing")
-        .filter(|v| v.is_object())
-        .unwrap_or(routing);
-    let ws_off = root
-        .pointer("/vendors/openai/scheduler/websocket_enabled")
-        .and_then(Value::as_bool)
-        .map(|v| !v)
-        .unwrap_or_else(|| {
-            root.get("websocket")
-                .and_then(|w| w.get("enabled"))
-                .and_then(Value::as_bool)
-                == Some(false)
-        });
-    let codex_ws_off = root.get("vendors").is_none()
-        && root
-            .get("codex")
-            .and_then(|c| c.get("websocket"))
-            .and_then(|w| w.get("enabled"))
-            .and_then(Value::as_bool)
-            == Some(false);
-    let explicit_http = root
-        .get("codex")
-        .and_then(|c| c.get("upstream_transport"))
-        .and_then(Value::as_str)
-        .is_some_and(|s| s.trim().eq_ignore_ascii_case("http"));
-    if ws_off || codex_ws_off || explicit_http {
-        "http"
-    } else {
-        "prefer_websocket"
-    }
+    gateway_proto::resolve_codex_upstream_transport(routing)
 }
 
 fn telemetry_runtime_for_vm(vm: &Value) -> Option<Value> {
@@ -538,7 +504,8 @@ pub fn default_codex_ws_limits_json(routing: Option<&Value>) -> Value {
     map.insert("proxy_retries_per_second".into(), json!(8u64));
     map.insert("proxy_connections".into(), json!(0u64));
     map.insert("fallback_after_ms".into(), json!(800u64));
-    map.insert("read_idle_ms".into(), json!(300_000u64));
+    // A single high-effort Codex step can stay silent for well over five minutes.
+    map.insert("read_idle_ms".into(), json!(1_200_000u64));
     map.insert("max_age_ms".into(), json!(3_300_000u64));
     map.insert("idle_ttl_ms".into(), json!(240_000u64));
     map.insert("idle_limit".into(), json!(0u64));
@@ -587,14 +554,6 @@ pub fn default_codex_ingress_limits_json(routing: Option<&Value>) -> Value {
 
 /// `SharedConfig`. `oauth_token_url` is the contract-test token endpoint (Node `oauthTokenUrl`);
 /// the kernel honours it only with `test_endpoints` on, which also forces it here.
-pub(super) fn build_shared_kernel_config_doc(
-    sock_path: &Path,
-    token: &str,
-    oauth_token_url: Option<&str>,
-) -> Value {
-    build_shared_kernel_config_doc_with_routing(sock_path, token, oauth_token_url, None)
-}
-
 pub fn build_shared_kernel_config_doc_with_routing(
     sock_path: &Path,
     token: &str,

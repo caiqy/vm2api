@@ -19,6 +19,7 @@ import {
   isRemoteVm,
   REMOTE_UNSUPPORTED_TEXT,
   slotRawEmail,
+  vmHasAccount,
 } from '@/lib/vm-kind'
 import { claudeTier, credExpiry, credentialExpiryMs } from '@/lib/vm-status'
 import { useNow } from '@/hooks/use-now'
@@ -31,6 +32,7 @@ import {
   TooltipTrigger,
 } from '@/components/ui/tooltip'
 import { StatusMark } from '@/components/status-mark'
+import { SlotTranslationNotice } from '@/features/plugins/slot-translation-notice'
 import { AllowedModelsCard } from '@/features/vm/allowed-models-card'
 import { AuthSchemeEditor } from '@/features/vm/auth-scheme-editor'
 import { codexAccountTimes } from '@/features/vm/codex-account-times'
@@ -132,6 +134,7 @@ export function VmAccountTab(props: VmAccountTabProps) {
               <CardTitle className='text-sm'>导入凭证</CardTitle>
             </CardHeader>
             <CardContent className='pt-0'>
+              {perms.admin && !gpt ? <SlotTranslationNotice vmId={id} /> : null}
               {blocked ? (
                 <div className='min-w-0 space-y-3'>
                   <p className='text-sm text-muted-foreground'>
@@ -221,10 +224,10 @@ export function VmAccountTab(props: VmAccountTabProps) {
               ) : (
                 <>
                   <Field label='Access' compact>
-                    {vm.has_token ? '已绑定' : '—'}
+                    {vmHasAccount(vm) ? '已绑定' : '—'}
                   </Field>
                   <Field label='Refresh' compact>
-                    {vm.has_refresh ? '已绑定' : '—'}
+                    {vm.has_refresh || vm.siwc ? '已绑定' : '—'}
                   </Field>
                   <Field label={gpt ? 'Access Token 到期' : '过期'} compact>
                     {fmtExpiresAt(credentialExpiryMs(vm))}
@@ -292,7 +295,7 @@ export function VmAccountTab(props: VmAccountTabProps) {
                 )}
                 {gpt ? null : <CredentialEditorButton vmId={id} />}
                 <VmPackageButton vmId={id} />
-                {perms.credential ? (
+                {perms.credential && !vm.siwc ? (
                   <Tooltip>
                     <TooltipTrigger asChild>
                       <span>

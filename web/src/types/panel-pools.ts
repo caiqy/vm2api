@@ -4,30 +4,6 @@ export type MainPoolKind = 'anthropic' | 'openai' | 'google'
 
 export type PoolAvailabilityState = 'available' | 'unavailable'
 
-export type RestrictReason =
-  | 'seats_full'
-  | 'rate_limited_429'
-  | 'concurrency_full'
-  | 'sessions_full'
-  | 'rpm_full'
-  | 'kernel_busy'
-  | 'quota_gate_reached'
-  | 'new_sessions_blocked'
-  | 'active_hours_rest'
-  | 'openai_degraded'
-
-export type UnavailableReason =
-  | 'disabled'
-  | 'permanent_ban'
-  | 'ban_suspected'
-  | 'auth_dead'
-  | 'offline'
-  | 'proxy_not_ready'
-  | 'license_invalid'
-  | 'hard_fault_cooldown'
-
-export type MainPoolStrategy = 'balanced' | 'fill' | 'cache_first'
-
 export type PoolRole =
   'primary' | 'standard' | 'overflow' | 'downgrade' | 'dedicated'
 
@@ -77,6 +53,8 @@ export type SystemPromptMode =
 export type SystemPromptPreset = 'official_full' | 'official'
 
 export type PromptMaskMode = 'inherit' | 'on' | 'off'
+
+export type ThinkingSignatureReplaceMode = 'inherit' | 'on' | 'off'
 
 export type ClientSystemPolicy =
   'prepend_pool' | 'append_pool' | 'replace_client'
@@ -212,6 +190,7 @@ export type SchedulerPool = {
   required_runtime_capabilities?: string[]
   allowed_models?: string[]
   prompt_mask_mode?: PromptMaskMode
+  thinking_signature_replace_mode?: ThinkingSignatureReplaceMode
   config_version?: number
   created_at?: string
   updated_at?: string
@@ -261,6 +240,7 @@ export type SchedulerPoolDraft = {
   required_runtime_capabilities?: string[]
   allowed_models: string[]
   prompt_mask_mode: PromptMaskMode
+  thinking_signature_replace_mode: ThinkingSignatureReplaceMode
 }
 
 export type SchedulerExplainRequest = {

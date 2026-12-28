@@ -18,9 +18,9 @@ use super::{
     build_unified_outbound_epoch, collect_model_gated_nodes_for_request,
     continuation_binding_matches_inbound, derive_scoped_gemini_conversation_id_with_reset,
     gemini_attempt_is_zero_mode, has_compact_header, is_codex_compaction_request,
-    is_compact_flat_request, is_google_ai_plan_model, lookup_session_last_message_id,
-    materialize_remote_image_sources, populate_acp_extra_fields, quota_reads,
-    request_prep::AnthropicPromptRisk, resolve_continuing_node_keys_for_family,
+    is_compact_flat_request, is_google_ai_plan_model, isolate_trailing_branch_tool_call_ids,
+    lookup_session_last_message_id, materialize_remote_image_sources, populate_acp_extra_fields,
+    quota_reads, request_prep::AnthropicPromptRisk, resolve_continuing_node_keys_for_family,
     resolve_gemini_target_channel_plan, resolve_legacy_allowed_node_keys_for_request,
     resolve_slot_prompt_flags, resolve_stable_outbound_epoch_generation,
     restore_gemini_idless_continuation_call_ids, run_sanitizer_with_prefix_cache,
@@ -37,6 +37,114 @@ pub(super) fn is_model_only_from_overlay(
         || gap_canonical_model.is_some_and(|canon| snap.is_model_only_from_overlay(node_key, canon))
 }
 
+// Only inline text history can move without resolving response, tool or file ownership.
+fn self_contained_responses_history(body: &Value) -> bool {
+    if body.get("store") != Some(&Value::Bool(false))
+        || body.get("generate").is_some_and(|v| v != true)
+        || body.get("background").is_some_and(|v| v != false)
+        || body.get("tools").is_some_and(|tools| {
+            !tools
+                .as_array()
+                .is_some_and(|items| items.iter().all(|tool| tool["type"] == "function"))
+        })
+        || [
+            "previous_response_id",
+            "conversation",
+            "prompt",
+            "response_id",
+            "encrypted_content",
+            "turn_state",
+            "response",
+        ]
+        .iter()
+        .any(|key| body.get(key).is_some())
+        || body
+            .pointer("/client_metadata/x-codex-turn-state")
+            .is_some()
+    {
+        return false;
+    }
+    let Some(items) = body.get("input").and_then(Value::as_array) else {
+        return false;
+    };
+    let mut saw_user = false;
+    for item in items {
+        if item.get("type").is_some_and(|kind| kind != "message")
+            || item.get("id").is_some()
+            || item.get("encrypted_content").is_some()
+            || item.get("call_id").is_some()
+            || item.get("tool_calls").is_some()
+        {
+            return false;
+        }
+        match item.get("role").and_then(Value::as_str) {
+            Some("system" | "developer") => (),
+            Some("user") => saw_user = true,
+            Some("assistant") if saw_user => (),
+            _ => return false,
+        }
+        match item.get("content") {
+            Some(Value::String(text)) if !text.is_empty() => (),
+            Some(Value::Array(parts))
+                if !parts.is_empty()
+                    && parts.iter().all(|part| {
+                        matches!(
+                            part.get("type").and_then(Value::as_str),
+                            Some("input_text" | "output_text")
+                        ) && part
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .is_some_and(|text| !text.is_empty())
+                    }) => {}
+            _ => return false,
+        }
+    }
+    items.last().is_some_and(|item| item["role"] == "user")
+}
+
+#[test]
+fn codex_history_accepts_inline_restarts_but_not_stateful_items() {
+    use serde_json::json;
+    let message = |role: &str| {
+        json!({"type":"message", "role":role,
+        "content":[{"type":"input_text", "text":"context"}]})
+    };
+    let mut body = json!({"store":false, "tools":[{"type":"function","name":"lookup"}], "input":[message("developer"), message("developer"), message("user")]});
+    assert!(self_contained_responses_history(&body));
+    body["input"].as_array_mut().unwrap().extend([
+        json!({"role":"assistant", "content":[{"type":"output_text","text":"answer"}]}),
+        message("user"),
+        message("user"),
+    ]);
+    assert!(self_contained_responses_history(&body));
+    for extra in [
+        json!({"previous_response_id":"resp_unknown"}),
+        json!({"conversation":"conv_1"}),
+        json!({"generate":false}),
+        json!({"background":true}),
+        json!({"store":true}),
+        json!({"tools":[{"type":"file_search"}]}),
+        json!({"client_metadata":{"x-codex-turn-state":"state"}}),
+    ] {
+        let mut invalid = body.clone();
+        invalid
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        assert!(!self_contained_responses_history(&invalid));
+    }
+    for item in [
+        json!({"type":"reasoning","id":"rs_1","encrypted_content":"opaque"}),
+        json!({"type":"function_call_output","call_id":"call_1"}),
+        json!({"type":"item_reference","id":"msg_1"}),
+        json!({"role":"user","content":[{"type":"input_file","file_id":"file_1"}]}),
+    ] {
+        let mut invalid = body.clone();
+        invalid["input"].as_array_mut().unwrap().insert(3, item);
+        assert!(!self_contained_responses_history(&invalid));
+    }
+}
+
 pub(super) struct AcquireRequestBuildCtx<'a> {
     pub(super) ctx: &'a UnifiedRequestContext,
     pub(super) facts: &'a gateway_ir::RoutingFacts,
@@ -46,6 +154,8 @@ pub(super) struct AcquireRequestBuildCtx<'a> {
     pub(super) jev_downgrade_pool_id: Option<&'a PoolId>,
     pub(super) panel_diagnostics: bool,
     pub(super) pinned_node_key: Option<&'a NodeKey>,
+    /// The model is switched off for Google accounts; only API endpoints may serve it.
+    pub(super) exclude_gemini_accounts: bool,
     pub(super) codex_slot_pin: Option<&'a NodeKey>,
     pub(super) codex_response_node: Option<&'a NodeKey>,
     pub(super) sched_model: &'a str,
@@ -99,6 +209,7 @@ pub(super) struct AttemptPrepInput<'a> {
     pub(super) gemini_owner_scope_str: &'a Option<String>,
     pub(super) effective_pre_session_id: &'a Option<CompactString>,
     pub(super) direct_continuation_binding: &'a Option<GeminiToolContinuationEntry>,
+    pub(super) conflicting_continuation_binding: &'a Option<GeminiToolContinuationEntry>,
     pub(super) continuation_call_ids: &'a [String],
     pub(super) trailing_tool_result_count: usize,
     pub(super) has_trailing_tool_results: bool,
@@ -120,6 +231,11 @@ pub(super) struct PreparedAttemptDraft {
     pub(super) attempt_routed_gemini_conv_id: Option<String>,
     pub(super) attempt_gemini_lineage_lease: Option<GeminiLineageInflightGuard>,
     pub(super) attempt_draft_tool_validation: DraftToolHistoryValidation,
+    pub(super) gemini_continuation_source: &'static str,
+    pub(super) gemini_lineage_branched: bool,
+    pub(super) gemini_fresh_branch_cold_seed: bool,
+    pub(super) gemini_trailing_tool_ids_isolated: usize,
+    pub(super) gemini_conflicting_conv_id: Option<String>,
     pub(super) resolved_cache_ttl: Option<ProtoCacheTtl>,
 }
 
@@ -151,6 +267,7 @@ impl FailoverRunner {
             gemini_owner_scope_str,
             effective_pre_session_id,
             direct_continuation_binding,
+            conflicting_continuation_binding,
             continuation_call_ids,
             trailing_tool_result_count,
             has_trailing_tool_results,
@@ -315,36 +432,74 @@ impl FailoverRunner {
         };
 
         // Resolve account-scoped CRAGGemini tool-continuation binding and pin exact `conversation_id`.
-        // Never bind to a prior continuation on an active account switch (`sticky_switched`) or
-        // on a reactive cold-start state-mismatch retry (`gemini_state_mismatch_retry_salt`).
+        // Never bind to a prior continuation on an active account switch (`sticky_switched`),
+        // partial/mutated batch mismatch, or reactive cold-start state-mismatch retry.
+        let mut gemini_continuation_source: &'static str = "none";
+        let mut gemini_conflicting_conv_id: Option<String> = None;
         let attempt_continuation_binding = if target_channel == TargetChannel::GeminiCrag
             && !is_gemini_compact
             && !sticky_switched
             && gemini_state_mismatch_retry_salt.is_none()
         {
-            direct_continuation_binding
-                .as_ref()
-                .filter(|b| b.account_id == slot_ctx.account_id)
-                .cloned()
-                .or_else(|| {
-                    if !has_trailing_tool_results {
-                        return None;
-                    }
-                    let scoped_conv_id = attempt_base_gemini_conv_id.as_deref()?;
-                    self.gemini_tool_continuations()
-                        .resolve_by_conv_id(scoped_conv_id)
-                        .filter(|b| {
-                            b.account_id == slot_ctx.account_id
-                                && continuation_binding_matches_inbound(
-                                    b,
-                                    continuation_call_ids,
-                                    trailing_tool_result_count,
-                                )
-                        })
-                })
+            if let Some(binding) = direct_continuation_binding.as_ref().filter(|b| {
+                b.account_id == slot_ctx.account_id
+                    && continuation_binding_matches_inbound(
+                        b,
+                        continuation_call_ids,
+                        trailing_tool_result_count,
+                    )
+            }) {
+                gemini_continuation_source = "direct";
+                Some(binding.clone())
+            } else if has_trailing_tool_results {
+                let by_conv = attempt_base_gemini_conv_id
+                    .as_deref()
+                    .and_then(|scoped_conv_id| {
+                        self.gemini_tool_continuations()
+                            .resolve_by_conv_id(scoped_conv_id)
+                            .or_else(|| {
+                                if !continuation_call_ids.is_empty() {
+                                    return None;
+                                }
+                                let routed_cid = self
+                                    .gemini_conversation_lineage()
+                                    .lookup_prefix_route_conv_id(
+                                        slot_ctx.account_id.as_str(),
+                                        scoped_conv_id,
+                                        &shared_flat.items,
+                                    )?;
+                                self.gemini_tool_continuations()
+                                    .resolve_by_conv_id(&routed_cid)
+                            })
+                            .filter(|b| {
+                                b.account_id == slot_ctx.account_id
+                                    && continuation_binding_matches_inbound(
+                                        b,
+                                        continuation_call_ids,
+                                        trailing_tool_result_count,
+                                    )
+                            })
+                    });
+                if by_conv.is_some() {
+                    gemini_continuation_source = "by_conv";
+                    by_conv
+                } else if let Some(conflict) = conflicting_continuation_binding
+                    .as_ref()
+                    .filter(|b| b.account_id == slot_ctx.account_id)
+                {
+                    gemini_continuation_source = "partial_mismatch";
+                    gemini_conflicting_conv_id = Some(conflict.conversation_id.clone());
+                    None
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
         } else {
             None
         };
+        let avoid_conv_id = gemini_conflicting_conv_id.as_deref();
 
         let pre_tool_validation =
             if target_channel == TargetChannel::GeminiCrag && !is_gemini_compact {
@@ -359,35 +514,41 @@ impl FailoverRunner {
 
         // Resolve stateful branch lineage so conflicting tabs / rewound histories isolate
         // onto deterministic `cs_<24hex>` `conversation_id`s without resetting shared `base_conv_id`.
-        let (attempt_routed_gemini_conv_id, gemini_lineage_branched, attempt_gemini_lineage_lease) =
-            if let Some(ref binding) = attempt_continuation_binding {
-                let lease = self
-                    .gemini_conversation_lineage()
-                    .reserve_conv_inflight(slot_ctx.account_id.as_str(), &binding.conversation_id);
-                (Some(binding.conversation_id.clone()), false, lease)
-            } else if let Some(ref base_cid) = attempt_base_gemini_conv_id {
-                let base_has_unmatched_pending_tools = self
-                    .gemini_tool_continuations()
-                    .resolve_by_conv_id(base_cid)
-                    .is_some_and(|b| b.account_id == slot_ctx.account_id);
-                let resolved = self.gemini_conversation_lineage().resolve_conversation_id(
-                    slot_ctx.account_id.as_str(),
-                    base_cid,
-                    &shared_flat.items,
-                    pre_tool_validation.is_self_consistent(),
-                    base_has_unmatched_pending_tools,
-                    continuation_call_ids,
-                    trailing_tool_result_count,
-                    gemini_state_mismatch_retry_salt,
-                );
-                (
-                    Some(resolved.routed_conv_id),
-                    resolved.branched,
-                    resolved.inflight_guard,
-                )
-            } else {
-                (None, false, None)
-            };
+        let (
+            attempt_routed_gemini_conv_id,
+            gemini_lineage_branched,
+            gemini_fresh_branch_cold_seed,
+            attempt_gemini_lineage_lease,
+        ) = if let Some(ref binding) = attempt_continuation_binding {
+            let lease = self
+                .gemini_conversation_lineage()
+                .reserve_conv_inflight(slot_ctx.account_id.as_str(), &binding.conversation_id);
+            (Some(binding.conversation_id.clone()), false, false, lease)
+        } else if let Some(ref base_cid) = attempt_base_gemini_conv_id {
+            let base_has_unmatched_pending_tools = self
+                .gemini_tool_continuations()
+                .resolve_by_conv_id(base_cid)
+                .is_some_and(|b| b.account_id == slot_ctx.account_id);
+            let resolved = self.gemini_conversation_lineage().resolve_conversation_id(
+                slot_ctx.account_id.as_str(),
+                base_cid,
+                &shared_flat.items,
+                pre_tool_validation.is_self_consistent(),
+                base_has_unmatched_pending_tools,
+                continuation_call_ids,
+                trailing_tool_result_count,
+                gemini_state_mismatch_retry_salt,
+                avoid_conv_id,
+            );
+            (
+                Some(resolved.routed_conv_id),
+                resolved.branched,
+                resolved.fresh_branch,
+                resolved.inflight_guard,
+            )
+        } else {
+            (None, false, false, None)
+        };
 
         if attempt_continuation_binding.is_some()
             || (gemini_lineage_branched && attempt_routed_gemini_conv_id.is_some())
@@ -556,7 +717,21 @@ impl FailoverRunner {
             }
         };
 
-        // Universal Fail-Closed Native Redactor
+        // CRAG can echo retained history. Never let an old numbered token resolve
+        // against this attempt's secrets. Other channels own their replay policy.
+        let scoped_redactor = (slot_ctx.redaction_enabled
+            && matches!(
+                target_channel,
+                TargetChannel::CcNativeCrag
+                    | TargetChannel::CcNativeShm
+                    | TargetChannel::GeminiCrag
+            ))
+        .then(|| {
+            native_redactor
+                .clone()
+                .with_request_nonce(uuid::Uuid::new_v4().as_u128())
+        });
+        let native_redactor = scoped_redactor.as_ref().unwrap_or(native_redactor);
         if let Err(red_err) = native_redactor.sanitize(&mut draft, slot_ctx) {
             let err = CanonicalStreamError {
                 code: CompactString::const_new("redaction_failed_closed"),
@@ -586,6 +761,28 @@ impl FailoverRunner {
                     }
                 }
             }
+        }
+
+        let should_isolate_trailing_tool_ids = target_channel == TargetChannel::GeminiCrag
+            && !is_gemini_compact
+            && !is_ephemeral_probe
+            && attempt_continuation_binding.is_none()
+            && has_trailing_tool_results
+            && pre_tool_validation.is_self_consistent()
+            && (gemini_state_mismatch_retry_salt.is_some()
+                || avoid_conv_id.is_some()
+                || gemini_fresh_branch_cold_seed);
+        let gemini_trailing_tool_ids_isolated = if should_isolate_trailing_tool_ids {
+            attempt_routed_gemini_conv_id.as_deref().map_or(0, |cid| {
+                isolate_trailing_branch_tool_call_ids(&mut draft, cid)
+            })
+        } else {
+            0
+        };
+        if attempt_continuation_binding.is_none()
+            && (gemini_lineage_branched || gemini_trailing_tool_ids_isolated > 0)
+        {
+            attempt_continuation_call_ids.clear();
         }
 
         let attempt_draft_tool_validation =
@@ -641,6 +838,11 @@ impl FailoverRunner {
             attempt_routed_gemini_conv_id,
             attempt_gemini_lineage_lease,
             attempt_draft_tool_validation,
+            gemini_continuation_source,
+            gemini_lineage_branched,
+            gemini_fresh_branch_cold_seed,
+            gemini_trailing_tool_ids_isolated,
+            gemini_conflicting_conv_id,
             resolved_cache_ttl,
         })
     }
@@ -843,6 +1045,17 @@ impl FailoverRunner {
             } else {
                 None
             },
+            thinking_signature_replace_override: if acquired.prompt_policy.mode
+                == scheduler_proto::SystemPromptMode::ZeroInject
+            {
+                match acquired.prompt_policy.thinking_signature_replace_mode {
+                    scheduler_proto::ThinkingSignatureReplaceMode::On => Some(true),
+                    scheduler_proto::ThinkingSignatureReplaceMode::Off => Some(false),
+                    scheduler_proto::ThinkingSignatureReplaceMode::Inherit => None,
+                }
+            } else {
+                None
+            },
         };
         AssembledAttemptSlotContext {
             sticky_switched,
@@ -863,9 +1076,11 @@ impl FailoverRunner {
         materialize_images_cfg: bool,
         deadline: Instant,
         eff_deadline_ms: u64,
-        claude_slot: bool,
+        translation_scope: crate::prompt_translation::PromptTranslationScope<'_>,
         native_redactor: &NativeRedactor,
         redaction_enabled: bool,
+        reply_injection: &mut Option<std::sync::Arc<dyn crate::prompt_translation::ReplyInjection>>,
+        reply_filter: Option<crate::prompt_translation::OwnedFilter>,
     ) -> Result<Arc<NormalizedFlatRequest>, Step2NormalizeAbort> {
         let mut parsed = parsed_inbound
             .parse_owned(headers)
@@ -885,14 +1100,10 @@ impl FailoverRunner {
         // failure policy).
         let redaction_filter =
             redaction_enabled.then_some(move |text: &str| native_redactor.would_redact(text));
-        crate::prompt_translation::translate_prompt(
+        let outcome = crate::prompt_translation::translate_prompt(
             self.prompt_translator(),
             &mut parsed,
-            crate::prompt_translation::PromptTranslationScope {
-                claude_slot,
-                anthropic_inbound: parsed_inbound.endpoint_kind.wire_protocol()
-                    == WireProtocol::Anthropic,
-            },
+            translation_scope,
             crate::prompt_translation::PromptTranslationBudget {
                 deadline,
                 total_ms: eff_deadline_ms,
@@ -900,9 +1111,12 @@ impl FailoverRunner {
             redaction_filter
                 .as_ref()
                 .map(|f| f as &(dyn Fn(&str) -> bool + Send + Sync)),
+            reply_filter,
         )
         .await
         .map_err(Step2NormalizeAbort::Translation)?;
+        // 无论本轮请求是否改写，流式与非流式响应都沿用引擎给出的句柄。
+        *reply_injection = outcome.into_reply();
         if parsed.facts.has_remote_images && materialize_images_cfg {
             let mat_rem = deadline.saturating_duration_since(Instant::now());
             if mat_rem.is_zero() {
@@ -1044,6 +1258,13 @@ impl FailoverRunner {
                 excluded.push(nk.clone());
             }
         }
+        if acq.exclude_gemini_accounts {
+            for n in &self.engine().config_snapshot().raw.nodes {
+                if n.node_type == NodeType::GeminiEnv && !excluded.contains(&n.node_key) {
+                    excluded.push(n.node_key.clone());
+                }
+            }
+        }
         // Google AI Plan / dual-transport candidate filtering:
         // - Standalone `GoogleAiPlanOnly`: only GeminiEnv accounts with ready Google AI Plan OAuth credentials.
         // - Explicit `CragGeminiOnly`: exclude standalone-only Google AI Plan accounts.
@@ -1183,6 +1404,14 @@ impl FailoverRunner {
             is_tool_continuation: acq.is_tool_continuation,
             has_trailing_tool_results: acq.has_trailing_tool_results,
             codex_response_node: acq.codex_response_node.cloned(),
+            self_contained_responses: !skip_session_gate
+                && acq.model_family == ModelFamily::Openai
+                && acq.inbound_proto == WireProtocol::OpenAiResponses
+                && !acq.has_previous_response_id
+                && !acq.is_tool_continuation
+                && acq.codex_slot_pin.is_none()
+                && !acq.ctx.headers.contains_key("x-codex-turn-state")
+                && self_contained_responses_history(acq.inbound_body_json),
             // Matches `isFableModel` in `src/lib/pool/upstream-error-policy.mjs:208` (`cc_native.rs:939`):
             // never misclassify `claude-opus-*` as Max-only Fable!
             is_fable_model: lower_model.contains("fable") || lower_model.contains("mythos"),
@@ -1194,6 +1423,7 @@ impl FailoverRunner {
                     .as_millis()
                     .min(u64::MAX as u128) as u64,
             ),
+            requested_image_count: 0,
         };
         let overlay = self
             .fleet_store()

@@ -1,5 +1,4 @@
-use crate::cache_bridge::StoreCacheInvalidationSink;
-use crate::config::{DataplaneMode, DataplanePlatforms, GatewayConfig, TopologyOwner};
+use crate::config::{DATAPLANE_MODE, GatewayConfig};
 #[cfg(test)]
 use crate::cp_routes::vm_codex::write_codex_accounts;
 use crate::cp_routes::vm_codex::{
@@ -38,7 +37,6 @@ use gateway_upstream::{
 use parking_lot::Mutex;
 use scheduler_core::SchedulerEngine;
 use scheduler_core::snapshot::IndexedSnapshot;
-use scheduler_daemon::router::CacheInvalidationSink;
 use scheduler_proto::{
     ConfigSnapshot, ConfigSyncRequest, NodeTelemetryUpdate, NodeType, PoolConfig, Role,
     TelemetryBatchRequest, TelemetrySource,
@@ -61,7 +59,7 @@ use vm2_schedcfg::gate::{
 use vm2_schedcfg::telemetry::{BatchLive, LiveCtx, ProxyView, SlotGate, SlotLive};
 use vm2_schedcfg::{BuildOutput, ManifestFsHandle, TopologyInput, drift};
 
-/// Lightweight O(1) operational observability payload served at `GET /internal/v1/gateway/stats`.
+/// Lightweight operational observability payload served at `GET /internal/v1/gateway/stats`.
 #[derive(Clone, Debug, Serialize)]
 pub struct GatewayStatsResponse {
     pub ok: bool,
@@ -89,16 +87,20 @@ pub struct GatewayStatsResponse {
     pub log_queue_depth: usize,
     pub log_inflight: usize,
     pub billing_pending: usize,
+    /// Finished requests which are not charged yet. Counts only requests with a hold.
+    pub billing_uncharged_requests: usize,
+    /// All bills in memory, also those which are charged and only wait for
+    /// their cache refresh.
+    pub billing_staged_bills: usize,
     pub background_tasks: Vec<&'static str>,
 }
 
-/// Lock-free / O(1) stats collector shared by the HTTP gateway and embedded scheduler UDS.
+/// In-memory stats collector served by the HTTP gateway.
 #[derive(Clone)]
 pub struct GatewayStatsCollector {
     pub engine: Arc<SchedulerEngine>,
     pub handover: Arc<HandoverCoordinator>,
     pub store: Option<Arc<GatewayStore>>,
-    pub dataplane_mode: DataplaneMode,
     pub worker_threads: usize,
     pub background_tasks: Arc<Vec<&'static str>>,
 }
@@ -122,7 +124,7 @@ impl GatewayStatsCollector {
         };
         GatewayStatsResponse {
             ok: !self.handover.is_shutting_down(),
-            dataplane_mode: self.dataplane_mode.as_str(),
+            dataplane_mode: DATAPLANE_MODE,
             role,
             worker_threads: self.worker_threads,
             inflight_streams: self.handover.in_flight_count(),
@@ -146,6 +148,8 @@ impl GatewayStatsCollector {
             log_queue_depth: store_stats.log_queue_depth,
             log_inflight: store_stats.log_inflight,
             billing_pending: store_stats.billing_pending,
+            billing_uncharged_requests: store_stats.billing_uncharged_requests,
+            billing_staged_bills: store_stats.billing_staged_bills,
             background_tasks: (*self.background_tasks).clone(),
         }
     }
@@ -166,8 +170,7 @@ pub struct CragSlotReloadSummary {
     pub failed: Vec<CragSlotReloadFailure>,
 }
 
-/// JSON response payload served by `POST /internal/v1/spec/reload` on both the HTTP gateway
-/// and the embedded scheduler UDS socket.
+/// JSON response payload served by `POST /internal/v1/spec/reload`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SpecReloadApiResponse {
     pub ok: bool,
@@ -559,11 +562,10 @@ pub async fn refresh_cluster_direct_links_from_db(
 /// `SchedulerEngine` using `TelemetrySource::ControlPlane` so Rust dataplane-owned
 /// quota/busy/auth_dead telemetry is never clobbered.
 ///
-/// Once `SchedulerEngine` is bootstrapped by hosted Node (`engine.is_control_plane_bootstrapped()`),
-/// hosted Node's `SchedulerRuntime` (`claudeNodeGate`, `proxyBlockedReason`, `account-quota.json`)
+/// Once a control-plane bootstrap has been applied (`engine.is_control_plane_bootstrapped()`), it
 /// owns live `schedulable=true` and `plan_tier` evaluation: disk sync only enforces explicit
 /// hard-down states (`!vm.schedulable`, stopped/error/dead/disabled/creating, or explicit
-/// `proxy_ready=false`) and never resurrects a Node-gated unschedulable VM or clobbers
+/// `proxy_ready=false`) and never resurrects a gated unschedulable VM or clobbers
 /// `proxy_ready=true` on VMs using managed `proxy_id` egress.
 pub fn sync_runtime_vm_telemetry(
     fleet: &dyn FleetSnapshotStore,
@@ -629,8 +631,8 @@ pub fn sync_runtime_vm_telemetry(
 }
 
 /// Hydrate or refresh [`SchedulerEngine`] topology directly from PG18 (`scheduler_pools`,
-/// `scheduler_pool_members`, `proxies`) + [`FleetSnapshotStore`] before hosted Node pushes
-/// `/internal/v1/bootstrap`. Returns `false` immediately once `is_control_plane_bootstrapped()`.
+/// `scheduler_pool_members`, `proxies`) + [`FleetSnapshotStore`] while no control-plane bootstrap
+/// (`/internal/v1/bootstrap`) has been applied. Returns `false` immediately once `is_control_plane_bootstrapped()`.
 pub async fn refresh_topology_from_db(
     store: &SchedulerPersistenceStore,
     fleet: &dyn FleetSnapshotStore,
@@ -689,7 +691,7 @@ pub(crate) fn should_wake_metadata_sync(prefixes: &[String]) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// Authoritative Rust scheduler topology owner (`KIN_SCHEDULER_TOPOLOGY_OWNER=rust`)
+// Authoritative scheduler topology controller
 // ---------------------------------------------------------------------------
 
 const RUST_TOPOLOGY_TICK_INTERVAL: Duration = Duration::from_secs(2);
@@ -898,6 +900,7 @@ enum GeminiRefresh {
 #[derive(Clone, Debug, Default)]
 struct GeminiHostCache {
     refresh: GeminiRefresh,
+    deferred_post_mutation: u32,
     inventory: GeminiHostInventory,
     // Only remember whether this host served environments. Socket removal
     // still revokes every grant, and an authoritative empty list clears this.
@@ -1092,8 +1095,15 @@ trait TopologyDataPort: Send + Sync {
     fn routing_snapshot(&self) -> Arc<gateway_store::RoutingSnapshot>;
     fn routing_applied(&self, _snapshot: Arc<gateway_store::RoutingSnapshot>) {}
     fn set_scope_accounts(&self, accounts: HashMap<String, Arc<Value>>);
+    fn set_gemini_models(&self, _models: HashMap<String, Arc<Vec<String>>>) {}
     async fn load_pg(&self, day_key: &str) -> PgTopologyReads;
-    async fn fetch_gemini(&self, timeout: Duration) -> GeminiHostListFetch;
+    async fn load_codex_daily_images_used(
+        &self,
+        _day_start_iso: &str,
+    ) -> Result<HashMap<String, u32>, String> {
+        Ok(HashMap::new())
+    }
+    async fn fetch_gemini(&self, timeout: Duration, body: &mut Vec<u8>) -> GeminiHostListFetch;
 }
 
 struct StoreTopologyDataPort {
@@ -1111,6 +1121,10 @@ impl TopologyDataPort for StoreTopologyDataPort {
 
     fn set_scope_accounts(&self, accounts: HashMap<String, Arc<Value>>) {
         self.store.runtime_view.set_scope_accounts(accounts);
+    }
+
+    fn set_gemini_models(&self, models: HashMap<String, Arc<Vec<String>>>) {
+        self.store.runtime_view.set_gemini_models(models);
     }
 
     fn routing_snapshot(&self) -> Arc<gateway_store::RoutingSnapshot> {
@@ -1170,8 +1184,26 @@ impl TopologyDataPort for StoreTopologyDataPort {
         }
     }
 
-    async fn fetch_gemini(&self, timeout: Duration) -> GeminiHostListFetch {
-        fetch_gemini_host_list_with_timeout(timeout).await
+    async fn load_codex_daily_images_used(
+        &self,
+        day_start_iso: &str,
+    ) -> Result<HashMap<String, u32>, String> {
+        self.store
+            .scheduler_store
+            .load_topology_codex_daily_images_used(day_start_iso)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn fetch_gemini(&self, timeout: Duration, body: &mut Vec<u8>) -> GeminiHostListFetch {
+        #[cfg(unix)]
+        return fetch_gemini_host_list_into(&resolve_gemini_host_socket_path(), timeout, body)
+            .await;
+        #[cfg(not(unix))]
+        {
+            let _ = (timeout, body);
+            GeminiHostListFetch::SocketAbsent
+        }
     }
 }
 
@@ -1240,6 +1272,7 @@ struct GatheredTopology {
     proxy_rows: Vec<JsObject>,
     ipv6_enabled: bool,
     daily_sessions_used: HashMap<String, u32>,
+    codex_daily_images_used: Option<HashMap<String, u32>>,
     daily_gate_enabled: bool,
     codex_daily_gate_enabled: bool,
     cluster_node_ids: HashSet<String>,
@@ -1439,8 +1472,17 @@ fn resolve_gemini_host_socket_path() -> PathBuf {
     PathBuf::from(raw)
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, test))]
 async fn fetch_gemini_host_list_from(socket_path: &Path, timeout: Duration) -> GeminiHostListFetch {
+    fetch_gemini_host_list_into(socket_path, timeout, &mut Vec::new()).await
+}
+
+#[cfg(unix)]
+async fn fetch_gemini_host_list_into(
+    socket_path: &Path,
+    timeout: Duration,
+    body_bytes: &mut Vec<u8>,
+) -> GeminiHostListFetch {
     use bytes::Bytes;
     use http_body_util::{BodyExt, Full};
     use hyper_util::rt::TokioIo;
@@ -1482,7 +1524,6 @@ async fn fetch_gemini_host_list_from(socket_path: &Path, timeout: Duration) -> G
             return GeminiHostListFetch::TransientError("http_status");
         }
 
-        let mut body_bytes = Vec::new();
         let mut body = resp.into_body();
         while let Some(frame_res) = body.frame().await {
             let frame = match frame_res {
@@ -1498,7 +1539,7 @@ async fn fetch_gemini_host_list_from(socket_path: &Path, timeout: Duration) -> G
         }
         drop(_conn_guard);
 
-        match parse_gemini_host_list(&body_bytes) {
+        match parse_gemini_host_list(body_bytes) {
             Ok(view) => GeminiHostListFetch::Loaded(view),
             Err(stage) => GeminiHostListFetch::TransientError(stage),
         }
@@ -1508,17 +1549,6 @@ async fn fetch_gemini_host_list_from(socket_path: &Path, timeout: Duration) -> G
         Ok(res) => res,
         Err(_) => GeminiHostListFetch::TransientError("timeout"),
     }
-}
-
-#[cfg(unix)]
-async fn fetch_gemini_host_list_with_timeout(timeout: Duration) -> GeminiHostListFetch {
-    let socket_path = resolve_gemini_host_socket_path();
-    fetch_gemini_host_list_from(&socket_path, timeout).await
-}
-
-#[cfg(not(unix))]
-async fn fetch_gemini_host_list_with_timeout(_timeout: Duration) -> GeminiHostListFetch {
-    GeminiHostListFetch::SocketAbsent
 }
 
 fn project_gemini_envs_from_host(
@@ -1703,17 +1733,17 @@ struct RustTopologyInner {
     project_root: PathBuf,
     data_dir: PathBuf,
     run_root: String,
-    dataplane_platforms: DataplanePlatforms,
     slot_env: SlotEnv,
     manifest_fs: ManifestFsHandle,
     engine: Arc<SchedulerEngine>,
     data_port: Arc<dyn TopologyDataPort>,
-    hosted_node_dialer: Option<Arc<ClusterDirectDialer>>,
+    fallback_dialer: Option<Arc<ClusterDirectDialer>>,
     google_ai_plan_store: Option<Arc<GoogleAiPlanStore>>,
     live_sources: OnceLock<Arc<LiveSources>>,
     version: AtomicU64,
     last: Mutex<Option<LastTopologyBuild>>,
     gemini_host: Mutex<GeminiHostCache>,
+    gemini_panel: OnceLock<std::sync::Weak<vm2_gemini_admin::GeminiPanel>>,
     auto_tier_checked_at: AtomicU64,
     config_retry: Mutex<ConfigRetryState>,
     config_retry_min_ms: u64,
@@ -1726,19 +1756,16 @@ impl RustTopologyController {
     fn new(
         project_root: PathBuf,
         data_dir: PathBuf,
-        dataplane_platforms: DataplanePlatforms,
         engine: Arc<SchedulerEngine>,
         store: Arc<GatewayStore>,
-        hosted_node_dialer: Option<Arc<ClusterDirectDialer>>,
         google_ai_plan_store: Option<Arc<GoogleAiPlanStore>>,
     ) -> Self {
         Self::with_data_port(
             project_root,
             data_dir,
-            dataplane_platforms,
             engine,
             Arc::new(StoreTopologyDataPort { store }),
-            hosted_node_dialer,
+            None,
             google_ai_plan_store,
             CONFIG_SYNC_RETRY_MIN_MS,
         )
@@ -1748,10 +1775,9 @@ impl RustTopologyController {
     fn with_data_port(
         project_root: PathBuf,
         data_dir: PathBuf,
-        dataplane_platforms: DataplanePlatforms,
         engine: Arc<SchedulerEngine>,
         data_port: Arc<dyn TopologyDataPort>,
-        hosted_node_dialer: Option<Arc<ClusterDirectDialer>>,
+        fallback_dialer: Option<Arc<ClusterDirectDialer>>,
         google_ai_plan_store: Option<Arc<GoogleAiPlanStore>>,
         config_retry_min_ms: u64,
     ) -> Self {
@@ -1768,17 +1794,17 @@ impl RustTopologyController {
                 project_root,
                 data_dir,
                 run_root,
-                dataplane_platforms,
                 slot_env,
                 manifest_fs: ManifestFsHandle(Arc::new(StdManifestFs)),
                 engine,
                 data_port,
-                hosted_node_dialer,
+                fallback_dialer,
                 google_ai_plan_store,
                 live_sources: OnceLock::new(),
                 version: AtomicU64::new(initial_ver),
                 last: Mutex::new(None),
                 gemini_host: Mutex::new(GeminiHostCache::default()),
+                gemini_panel: OnceLock::new(),
                 auto_tier_checked_at: AtomicU64::new(0),
                 config_retry: Mutex::new(ConfigRetryState::default()),
                 config_retry_min_ms,
@@ -1849,7 +1875,23 @@ impl RustTopologyController {
         };
         let gemini_fetch_fut = async {
             if should_fetch_gemini {
-                Some(self.inner.data_port.fetch_gemini(gemini_timeout).await)
+                let started = std::time::Instant::now();
+                let mut body = Vec::new();
+                let result = self
+                    .inner
+                    .data_port
+                    .fetch_gemini(gemini_timeout, &mut body)
+                    .await;
+                if matches!(result, GeminiHostListFetch::Loaded(_))
+                    && let Some(panel) = self
+                        .inner
+                        .gemini_panel
+                        .get()
+                        .and_then(std::sync::Weak::upgrade)
+                {
+                    panel.observe_host_list(started, body);
+                }
+                Some(result)
             } else {
                 None
             }
@@ -1900,12 +1942,21 @@ impl RustTopologyController {
                 None => (cache.cached_view(), cache.pending_retry()),
             };
             if cache.refresh == GeminiRefresh::Requested {
-                // A newer mutation raced both reads. Its wake will fetch a coherent pair.
-                return Err(PgGatherError {
-                    failed_query: "gemini_host_list",
-                    error: "waiting for post-mutation inventory".into(),
-                    now_u64,
-                });
+                // A newer mutation raced both reads. Defer once for a coherent pair, then
+                // publish the valid fetched view while keeping Requested set so the follow-up
+                // wake still reconciles — prevents continuous mutations from starving callers
+                // with 503 snapshot_unavailable.
+                if resolved.0.is_none() || cache.deferred_post_mutation < 1 {
+                    cache.deferred_post_mutation = cache.deferred_post_mutation.saturating_add(1);
+                    return Err(PgGatherError {
+                        failed_query: "gemini_host_list",
+                        error: "waiting for post-mutation inventory".into(),
+                        now_u64,
+                    });
+                }
+                cache.deferred_post_mutation = 0;
+            } else {
+                cache.deferred_post_mutation = 0;
             }
             let unavailable =
                 resolved.0.is_none() && (resolved.1.is_some() || cache.had_environments);
@@ -2039,6 +2090,49 @@ impl RustTopologyController {
         }
 
         let vms = vm2_schedcfg::list_vms(&disk.raw_vms, &routing, now_f64);
+        let codex_daily_image_gate_enabled = vm2_schedcfg::pools::codex_quota(&routing)
+            .get("daily_image_limit")
+            .and_then(Value::as_u64)
+            .is_some_and(|v| v > 0)
+            || vms.iter().any(|vm| {
+                vm2_schedcfg::codex::is_codex_vm(vm)
+                    && vm2_sched_helpers::panel::slots::summary::codex_window_override(vm)
+                        .and_then(|ov| ov.get("daily_image_limit").and_then(Value::as_u64))
+                        .is_some_and(|v| v > 0)
+            });
+        let codex_daily_images_used = if codex_daily_image_gate_enabled {
+            let day_start_ms = scheduler_core::daily_gate::next_day_reset_ms(now_u64, &reset_tz)
+                .saturating_sub(86_400_000);
+            let day_start_iso = gateway_upstream::format_utc_rfc3339_ms(day_start_ms);
+            match self
+                .inner
+                .data_port
+                .load_codex_daily_images_used(&day_start_iso)
+                .await
+            {
+                // The ledger names an account by the hash of its id.
+                Ok(used) => Some(
+                    used.into_iter()
+                        .filter_map(|(account, n)| {
+                            let key = match account.strip_prefix("openai:") {
+                                Some(id) => vm2_schedcfg::codex::chatgpt_id_key(Some(id))?,
+                                None => account,
+                            };
+                            Some((key, n))
+                        })
+                        .collect(),
+                ),
+                Err(e) => {
+                    warn!(
+                        error = %e,
+                        "rust topology: load_codex_daily_images_used failed; preserving live baseline"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let daily_gate = Some(gate_cfg);
 
         let input = TopologyInput {
@@ -2080,6 +2174,7 @@ impl RustTopologyController {
             proxy_rows,
             ipv6_enabled,
             daily_sessions_used,
+            codex_daily_images_used,
             daily_gate_enabled,
             codex_daily_gate_enabled,
             cluster_node_ids,
@@ -2099,7 +2194,7 @@ impl RustTopologyController {
     fn data_path_for(
         vm: &Value,
         cluster: Option<&vm2_cluster::manager::ClusterManager>,
-        hosted_node_dialer: Option<&ClusterDirectDialer>,
+        fallback_dialer: Option<&ClusterDirectDialer>,
         registered_nodes: &HashSet<String>,
     ) -> DataPath {
         // Reachability is per slot. A stored direct-link target cannot override a failed
@@ -2115,9 +2210,9 @@ impl RustTopologyController {
         else {
             return DataPath::Local;
         };
-        // Only the legacy Node control plane owns relays outside this process. During
-        // Rust startup wait for attach_live_sources before admitting remote slots.
-        let Some(dialer) = hosted_node_dialer else {
+        // The gateway has no dialer here: at startup remote slots wait for attach_live_sources.
+        // Only a caller of `with_data_port` can supply one.
+        let Some(dialer) = fallback_dialer else {
             return DataPath::Offline;
         };
         if !registered_nodes.contains(node_id) {
@@ -2162,10 +2257,39 @@ impl RustTopologyController {
             .set_scope_accounts(slots.chain(envs).collect());
     }
 
+    /// Hand the probed models of every Google account to the model list. While the host cannot be
+    /// read the last answer stays, so the list does not shrink with it.
+    fn publish_gemini_models(&self, gathered: &GatheredTopology) {
+        if gathered.gemini_retry.is_some() {
+            return;
+        }
+        let models = gathered.input.gemini_envs.iter().filter_map(|env| {
+            let id = env.get("id")?.as_str()?;
+            if gathered
+                .input
+                .gemini_prefs
+                .get(id)
+                .and_then(|p| p.get("schedulable"))
+                == Some(&Value::Bool(false))
+            {
+                return None;
+            }
+            let models: Vec<String> = env
+                .get("models")?
+                .as_array()?
+                .iter()
+                .filter_map(|m| m.as_str().map(str::to_owned))
+                .collect();
+            (!models.is_empty()).then(|| (format!("gemini_env:{id}"), Arc::new(models)))
+        });
+        self.inner.data_port.set_gemini_models(models.collect());
+    }
+
     fn push_telemetry(&self, gathered: &GatheredTopology, diff: bool) -> Option<usize> {
         self.publish_scope_accounts(gathered);
+        self.publish_gemini_models(gathered);
         let now_u64 = gathered.input.now_ms as u64;
-        if diff && self.inner.dataplane_platforms.codex {
+        if diff {
             let current = self.inner.engine.config_snapshot();
             seed_newly_configured_codex_slots(
                 &self.inner.engine,
@@ -2179,16 +2303,17 @@ impl RustTopologyController {
         }
         let pool_cfg = PoolCfg::from_routing(&gathered.input.routing);
         let live_ctx = LiveCtx {
-            omit_dynamic_quota: self.inner.dataplane_platforms.anthropic,
+            omit_dynamic_quota: true,
             // Rust Gemini data plane does not yet natively poll/report CRAGGemini `/health`
             // `runtime_max_concurrency`, `kernel_busy`, and `model_group_quotas`.
             omit_gemini_dynamic: gathered.gemini_retry.is_some(),
             pool: Some(pool_cfg),
         };
-        let proxy_view = (!gathered.proxy_rows.is_empty()).then_some(ProxyView {
+        // A successful empty PG read means the last exit was removed. Query errors abort gather.
+        let proxy_view = ProxyView {
             rows: &gathered.proxy_rows,
             ipv6_enabled: gathered.ipv6_enabled,
-        });
+        };
         let live_sources = self.inner.live_sources.get();
         let foreign_external = live_sources
             .and_then(|ls| (ls.foreign)())
@@ -2241,7 +2366,7 @@ impl RustTopologyController {
                             data_path: Self::data_path_for(
                                 raw,
                                 live_sources.map(|ls| ls.cluster.as_ref()),
-                                self.inner.hosted_node_dialer.as_deref(),
+                                self.inner.fallback_dialer.as_deref(),
                                 &gathered.cluster_node_ids,
                             ),
                         },
@@ -2269,6 +2394,14 @@ impl RustTopologyController {
                     None
                 }
             };
+            let daily_images_used = if codex {
+                let acc_key = vm2_schedcfg::codex::resolve_codex_account_session_key(vm);
+                gathered.codex_daily_images_used.as_ref().and_then(|map| {
+                    (!acc_key.is_empty()).then(|| map.get(&acc_key).copied().unwrap_or(0))
+                })
+            } else {
+                None
+            };
             SlotLive {
                 gate,
                 host_memory_critical,
@@ -2276,6 +2409,7 @@ impl RustTopologyController {
                 external_in_flight: ext,
                 kernel_health,
                 daily_sessions_used,
+                daily_images_used,
             }
         };
         let gemini_external = |node_key: &str, node_id: &str| -> f64 {
@@ -2288,9 +2422,9 @@ impl RustTopologyController {
         };
         let batch_live = BatchLive {
             ipv6_enabled: gathered.ipv6_enabled,
-            proxy_pool: proxy_view.as_ref(),
+            proxy_pool: Some(&proxy_view),
             ctx: &live_ctx,
-            omit_codex_dynamic: self.inner.dataplane_platforms.codex,
+            omit_codex_dynamic: true,
             slot_live: &slot_live,
             gemini_external: &gemini_external,
         };
@@ -2420,6 +2554,25 @@ impl RustTopologyController {
             }
         };
         snap.gemini_inventory_unavailable = gathered.gemini_inventory_unavailable;
+        // Team members share chatgpt_account_id. As in batch import, conflicting
+        // known emails rule out a reimport without changing the quota or billing key.
+        for node in &snap.nodes {
+            if node.node_type == NodeType::CodexVm
+                && let Some(vm) = gathered.raw_by_id.get(node.node_id.as_str())
+                && let Some(email) = vm
+                    .pointer("/codex/email")
+                    .or_else(|| vm.get("email"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                use sha2::{Digest, Sha256};
+                snap.codex_member_hashes.insert(
+                    node.node_key.clone(),
+                    Sha256::digest(email.to_ascii_lowercase()).into(),
+                );
+            }
+        }
         if gathered.gemini_retry.is_some() {
             restrict_stale_gemini(&mut snap, &previous);
         }
@@ -2440,7 +2593,7 @@ impl RustTopologyController {
             // Quota is omitted from regular telemetry. Seed only newly configured or
             // account-switched Codex slots so a failed initial sync, a later import,
             // or an account switch recovers persisted quota readings.
-            if self.inner.dataplane_platforms.codex {
+            {
                 let current = self.inner.engine.config_snapshot();
                 seed_newly_configured_codex_slots(
                     &self.inner.engine,
@@ -2606,7 +2759,7 @@ pub type CodexRuntimeTopologyTrigger = Arc<dyn Fn(&[&str]) + Send + Sync>;
 pub type CodexRuntimeListCacheInvalidator = Arc<dyn Fn() + Send + Sync>;
 
 /// Control-plane consumer of passive Anthropic unified quota snapshots (#4016), attached once the
-/// in-process Rust control plane exists. Without it (Node control plane, or none) the snapshots
+/// in-process Rust control plane exists. Without it the snapshots
 /// only feed the scheduler engine, as before.
 pub type AnthropicQuotaSink = Arc<dyn Fn(AnthropicQuotaPersistEvent) + Send + Sync>;
 
@@ -3312,6 +3465,8 @@ async fn flush_codex_runtime_batch(
     }
 }
 
+const CODEX_PER_SLOT_MAX_CACHED_SLOTS: usize = 2_048;
+
 pub(crate) struct CodexPerSlotRefresher {
     project_root: PathBuf,
     runtime_view: Arc<dyn FleetSnapshotStore>,
@@ -3320,6 +3475,7 @@ pub(crate) struct CodexPerSlotRefresher {
     token_url: String,
     locks: DashMap<String, Arc<tokio::sync::Mutex<()>>>,
     recent_rotations: DashMap<String, (String, u64)>,
+    refresh_backoff: Arc<crate::cp_routes::codex_cred_runtime::CodexRefreshBackoff>,
 }
 
 impl CodexPerSlotRefresher {
@@ -3336,7 +3492,16 @@ impl CodexPerSlotRefresher {
             token_url: CODEX_OAUTH_TOKEN_URL.to_owned(),
             locks: DashMap::new(),
             recent_rotations: DashMap::new(),
+            refresh_backoff: Arc::new(
+                crate::cp_routes::codex_cred_runtime::CodexRefreshBackoff::default(),
+            ),
         }
+    }
+
+    pub(crate) fn refresh_backoff(
+        &self,
+    ) -> Arc<crate::cp_routes::codex_cred_runtime::CodexRefreshBackoff> {
+        Arc::clone(&self.refresh_backoff)
     }
 
     pub(crate) fn with_list_cache_invalidator(
@@ -3437,8 +3602,13 @@ impl CodexPerSlotRefresher {
     }
 
     pub(crate) fn slot_lock(&self, vm_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let key = vm_id.trim();
+        if !self.locks.contains_key(key) && self.locks.len() >= CODEX_PER_SLOT_MAX_CACHED_SLOTS {
+            // Only evict idle per-slot locks (no active holder or waiter outside the map).
+            self.locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+        }
         self.locks
-            .entry(vm_id.trim().to_owned())
+            .entry(key.to_owned())
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
             .clone()
     }
@@ -3447,8 +3617,30 @@ impl CodexPerSlotRefresher {
         let vm_id = vm_id.trim();
         let access_token = access_token.trim();
         if !vm_id.is_empty() && !access_token.is_empty() {
+            self.refresh_backoff.clear(vm_id);
+            let now = Self::now_ms();
+            if !self.recent_rotations.contains_key(vm_id)
+                && self.recent_rotations.len() >= CODEX_PER_SLOT_MAX_CACHED_SLOTS
+            {
+                self.prune_stale_rotations(now);
+            }
             self.recent_rotations
-                .insert(vm_id.to_owned(), (access_token.to_owned(), Self::now_ms()));
+                .insert(vm_id.to_owned(), (access_token.to_owned(), now));
+        }
+    }
+
+    fn prune_stale_rotations(&self, now_ms: u64) {
+        self.recent_rotations
+            .retain(|_, (_, ts)| now_ms.saturating_sub(*ts) <= CODEX_PER_SLOT_ROTATION_COALESCE_MS);
+        if self.recent_rotations.len() >= CODEX_PER_SLOT_MAX_CACHED_SLOTS {
+            if let Some(oldest_key) = self
+                .recent_rotations
+                .iter()
+                .min_by_key(|e| e.value().1)
+                .map(|e| e.key().clone())
+            {
+                self.recent_rotations.remove(&oldest_key);
+            }
         }
     }
 
@@ -3491,18 +3683,15 @@ impl CodexPerSlotRefresher {
                 self.project_root.to_string_lossy().into_owned(),
                 Arc::new(vm2_slot::util::SystemClock),
             );
-            let Ok(Some(record)) = store.read(vm_id) else {
-                return false;
-            };
-            let actual = crate::cp_routes::vm_codex::record_grant(&record);
-            actual == grant
+            let record = store.read(vm_id).ok()??;
+            (crate::cp_routes::vm_codex::record_grant(&record) == grant).then_some(record)
         };
         let stale = || CodexAccessRefreshOutcome::Skipped {
             reason: CompactString::const_new("account_changed"),
         };
-        if !current() {
+        let Some(record) = current() else {
             return stale();
-        }
+        };
 
         let accounts = read_codex_accounts(&self.project_root, vm_id);
         let (disk_access, refresh_token) = Self::first_account_tokens(&accounts);
@@ -3530,19 +3719,43 @@ impl CodexPerSlotRefresher {
             };
         }
 
-        let proxy_url = self.runtime_view.get_vm(vm_id).and_then(|vm| {
-            let mut proxy_obj = Map::new();
-            if let Some(ref id) = vm.proxy_id {
-                proxy_obj.insert("id".into(), Value::String(id.to_string()));
+        if self
+            .refresh_backoff
+            .remaining_ms(vm_id, now_ms as i64)
+            .is_some()
+        {
+            return CodexAccessRefreshOutcome::Skipped {
+                reason: CompactString::const_new("refresh_backoff"),
+            };
+        }
+
+        // The scheduler snapshot can be absent and does not carry the slot's node binding.
+        let vm = vm2_slot::json_bridge::to_serde(&vm2_slot::jscompat_local::json::JsValue::Object(
+            record,
+        ));
+        let node_proxy = match crate::cp_routes::vm_codex::node_credential_proxy(&vm) {
+            Ok(url) => url,
+            Err(reason) => {
+                return CodexAccessRefreshOutcome::Skipped {
+                    reason: CompactString::const_new(reason),
+                };
             }
-            if let Some(ref url) = vm.proxy_url {
-                proxy_obj.insert("url".into(), Value::String(url.clone()));
-            }
-            if proxy_obj.is_empty() {
-                None
-            } else {
-                host_proxy_url_for_vm(&serde_json::json!({ "proxy": Value::Object(proxy_obj) }))
-            }
+        };
+        let proxy_url = node_proxy.or_else(|| {
+            self.runtime_view.get_vm(vm_id).and_then(|vm| {
+                let mut proxy_obj = Map::new();
+                if let Some(ref id) = vm.proxy_id {
+                    proxy_obj.insert("id".into(), Value::String(id.to_string()));
+                }
+                if let Some(ref url) = vm.proxy_url {
+                    proxy_obj.insert("url".into(), Value::String(url.clone()));
+                }
+                if proxy_obj.is_empty() {
+                    None
+                } else {
+                    host_proxy_url_for_vm(&serde_json::json!({ "proxy": Value::Object(proxy_obj) }))
+                }
+            })
         });
         let user_agent = codex_user_agent_override(&self.runtime_view.routing().raw)
             .unwrap_or_else(|| CODEX_DEFAULT_USER_AGENT.to_owned());
@@ -3590,6 +3803,12 @@ impl CodexPerSlotRefresher {
             Ok(r) => r,
             Err(e) => {
                 warn!(vm_id = %vm_id, error = %e, "codex per-slot refresh request failed");
+                self.refresh_backoff.record_transient_failure(
+                    vm_id,
+                    0,
+                    None,
+                    Self::now_ms() as i64,
+                );
                 return CodexAccessRefreshOutcome::Skipped {
                     reason: CompactString::const_new(if e.is_timeout() {
                         "refresh_timeout"
@@ -3601,13 +3820,20 @@ impl CodexPerSlotRefresher {
         };
 
         let status = resp.status().as_u16();
+        let retry_after_ms = crate::cp_routes::codex_cred_runtime::parse_retry_after_ms(
+            resp.headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok()),
+            Self::now_ms() as i64,
+        );
         let raw_text = resp.text().await.unwrap_or_default();
         let payload: Value = serde_json::from_str(&raw_text).unwrap_or(Value::Null);
 
-        if !current() {
+        if current().is_none() {
             return stale();
         }
         if let Some(reason) = Self::is_grant_dead_oauth_error(status, &payload, &raw_text) {
+            self.refresh_backoff.clear(vm_id);
             let observed_at_ms = Self::now_ms();
             if let Some(ref store) = self.vm2_store {
                 let store = store.clone();
@@ -3629,6 +3855,12 @@ impl CodexPerSlotRefresher {
         }
 
         if status >= 400 {
+            self.refresh_backoff.record_transient_failure(
+                vm_id,
+                status,
+                retry_after_ms,
+                Self::now_ms() as i64,
+            );
             return CodexAccessRefreshOutcome::Skipped {
                 reason: CompactString::from(format!("refresh_http_{status}")),
             };
@@ -3705,7 +3937,6 @@ impl CodexPerSlotRefresher {
 /// supervising every background task via a unified `tokio::sync::watch` cancellation channel.
 pub struct WiredGatewayRuntime {
     pub store: Arc<GatewayStore>,
-    pub cache_sink: Arc<dyn CacheInvalidationSink>,
     pub dataplane: GatewayDataPlane,
     pub spec_registry: Arc<SpecRegistry>,
     pub spec_reload: SpecReloadCoordinator,
@@ -3735,14 +3966,13 @@ impl WiredGatewayRuntime {
         cfg: &GatewayConfig,
         engine: Arc<SchedulerEngine>,
     ) -> Result<Self, StoreError> {
-        Self::open_with_handover(cfg, engine, None, true).await
+        Self::open_with_handover(cfg, engine, None).await
     }
 
     pub async fn open_with_handover(
         cfg: &GatewayConfig,
         engine: Arc<SchedulerEngine>,
         handover: Option<Arc<HandoverCoordinator>>,
-        rust_control_plane: bool,
     ) -> Result<Self, StoreError> {
         let store = Arc::new(GatewayStore::open(&cfg.to_store_config()).await?);
         match std::env::var("KIN_EXECUTION_BOARD").as_deref() {
@@ -3764,7 +3994,7 @@ impl WiredGatewayRuntime {
         let price_catalog = Arc::new(PriceCatalog::new());
         let direct_dialer = Arc::new(ClusterDirectDialer::new());
 
-        let rust_topology_owner = cfg.topology_owner == TopologyOwner::Rust;
+        let runs_topology_controller = !cfg.external_topology;
 
         let google_ai_plan_store = match GoogleAiPlanStore::new(
             cfg.data_dir.clone(),
@@ -3788,14 +4018,12 @@ impl WiredGatewayRuntime {
         // so credential locks, routing hints, and daily reset timezones apply immediately on restart.
         let _ = refresh_price_catalog_from_db(&store.scheduler_store, &price_catalog).await;
         let _ = refresh_cluster_direct_links_from_db(&store.scheduler_store, &direct_dialer).await;
-        let rust_topology_controller: Option<RustTopologyController> = if rust_topology_owner {
+        let rust_topology_controller: Option<RustTopologyController> = if runs_topology_controller {
             let controller = RustTopologyController::new(
                 cfg.project_root.clone(),
                 cfg.data_dir.clone(),
-                cfg.dataplane_platforms,
                 Arc::clone(&engine),
                 Arc::clone(&store),
-                (!rust_control_plane).then(|| Arc::clone(&direct_dialer)),
                 google_ai_plan_store.clone(),
             );
             controller.sync_topology("startup").await;
@@ -3817,8 +4045,6 @@ impl WiredGatewayRuntime {
             None
         };
 
-        let cache_sink: Arc<dyn CacheInvalidationSink> =
-            Arc::new(StoreCacheInvalidationSink::new(store.cache.clone()));
         let jev_classifier = Arc::new(RemoteHttpJevClassifier::new(ReqwestJevTransport::new()));
         let vm2_risk_engine = Vm2RiskEngine::start(
             store.vm2_risk.clone(),
@@ -3851,7 +4077,7 @@ impl WiredGatewayRuntime {
                 store.runtime_view.clone(),
                 Arc::clone(&api_direct_client),
             )
-            .with_shared_run_dir(rust_control_plane.then(|| cfg.codex_run_dir()).flatten())
+            .with_shared_run_dir(cfg.codex_run_dir())
             .with_shared_takeover_check({
                 let coordinator = handover.as_ref().map(Arc::downgrade);
                 move || {
@@ -3915,6 +4141,9 @@ impl WiredGatewayRuntime {
         > = Arc::new(OnceLock::new());
         // Off until the panel settings say otherwise; the control plane loads them later.
         let translation = crate::cp_wire::plugins::new_translation_engine();
+        translation.attach_store(Arc::new(crate::cp_wire::plugins::GatewaySentStore(
+            Arc::clone(&store.cache),
+        )));
 
         let mut failover_builder = FailoverRunner::new(
             Arc::clone(&engine),
@@ -3968,9 +4197,9 @@ impl WiredGatewayRuntime {
             "runtime_view_watcher",
         ];
 
-        // 0. When `KIN_SCHEDULER_TOPOLOGY_OWNER=rust`, supervise the 2s diff telemetry +
-        //    45s heartbeat + drift::detect loop (initial startup snapshot already synced before
-        //    5-table hydration; never yields to Node bootstrap).
+        // 0. With a topology controller, supervise the 2s diff telemetry + 45s heartbeat +
+        //    drift::detect loop (the initial startup snapshot is already synced before 5-table
+        //    hydration).
         let topology_resync_wake: Option<Arc<Notify>> =
             if let Some(controller) = rust_topology_controller.clone() {
                 let wake = Arc::new(Notify::new());
@@ -4330,14 +4559,14 @@ impl WiredGatewayRuntime {
                             }
                             let _ = refresh_price_catalog_from_db(&sched_store, &catalog).await;
                             let _ = refresh_cluster_direct_links_from_db(&sched_store, &dialer).await;
-                            if !rust_topology_owner && !eng.is_control_plane_bootstrapped() {
+                            if !runs_topology_controller && !eng.is_control_plane_bootstrapped() {
                                 let _ = refresh_topology_from_db(&sched_store, fleet.as_ref(), &eng).await;
                             }
                             if let Some(ref gs) = gap_store_sync {
                                 let _ = gs.refresh_slot_prefs_from_storage().await;
                                 gs.sync_standalone_envs_to_scheduler(&eng);
                             }
-                            if !rust_topology_owner {
+                            if !runs_topology_controller {
                                 let _ = sync_runtime_vm_telemetry(fleet.as_ref(), &eng);
                             }
                         }
@@ -4348,14 +4577,14 @@ impl WiredGatewayRuntime {
                             tick_count = tick_count.wrapping_add(1);
                             let _ = refresh_price_catalog_from_db(&sched_store, &catalog).await;
                             let _ = refresh_cluster_direct_links_from_db(&sched_store, &dialer).await;
-                            if !rust_topology_owner && !eng.is_control_plane_bootstrapped() {
+                            if !runs_topology_controller && !eng.is_control_plane_bootstrapped() {
                                 let _ = refresh_topology_from_db(&sched_store, fleet.as_ref(), &eng).await;
                             }
                             if let Some(ref gs) = gap_store_sync {
                                 let _ = gs.refresh_slot_prefs_from_storage().await;
                                 gs.sync_standalone_envs_to_scheduler(&eng);
                             }
-                            if !rust_topology_owner {
+                            if !runs_topology_controller {
                                 let _ = sync_runtime_vm_telemetry(fleet.as_ref(), &eng);
                             }
                             #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -4465,7 +4694,6 @@ impl WiredGatewayRuntime {
 
         Ok(Self {
             store,
-            cache_sink,
             dataplane,
             spec_registry,
             spec_reload,
@@ -4507,7 +4735,7 @@ impl WiredGatewayRuntime {
             .await
             && !self.engine.is_control_plane_bootstrapped()
         {
-            return Err("standby Node topology unavailable before scheduler hydration");
+            return Err("standby topology unavailable before scheduler hydration");
         }
         Ok(())
     }
@@ -4530,6 +4758,18 @@ impl WiredGatewayRuntime {
                 }],
             });
         })
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn attach_gemini_panel(&self, plane: &crate::cp_wire::gemini::GeminiPlane) {
+        if let Some(controller) = &self.rust_topology_controller
+            && plane.host_client.socket_path() == resolve_gemini_host_socket_path()
+        {
+            let _ = controller
+                .inner
+                .gemini_panel
+                .set(Arc::downgrade(&plane.panel));
+        }
     }
 
     pub(crate) fn gemini_resync_callback(
@@ -4630,13 +4870,15 @@ impl WiredGatewayRuntime {
     /// awaiting clean task exit up to `timeout` before aborting any stragglers.
     pub async fn stop_background_jobs_graceful(&mut self, timeout: Duration) {
         let _ = self.shutdown_tx.send(true);
-        self.vm2_risk_engine.shutdown();
         self.store.close_background_watchers();
 
-        let tasks = std::mem::take(&mut self.bg_tasks);
-        if tasks.is_empty() {
-            return;
-        }
+        let mut tasks = std::mem::take(&mut self.bg_tasks);
+        // Runs next to the other tasks, so a slow write does not use up their time.
+        let risk = Arc::clone(&self.vm2_risk_engine);
+        tasks.push((
+            "jev_usage_writer",
+            tokio::spawn(async move { risk.shutdown_graceful(timeout).await }),
+        ));
         let deadline = tokio::time::Instant::now() + timeout;
         for (name, mut handle) in tasks {
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -5129,12 +5371,7 @@ mod tests {
         };
 
         let mut pg_schema_cleanup: Option<(String, String)> = None;
-        let sched_store = if let Some(base_pg) = std::env::var("VM2API_TEST_PG_URL")
-            .ok()
-            .or_else(|| std::env::var("TEST_PG_URL").ok())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-        {
+        let sched_store = if let Some(base_pg) = gateway_store::test_pg_url() {
             let schema = format!(
                 "t_wire_topo_{}_{}",
                 std::process::id(),
@@ -5254,7 +5491,6 @@ mod tests {
             engine: Arc::clone(&engine),
             handover: Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
             store: None,
-            dataplane_mode: DataplaneMode::All,
             worker_threads: 1,
             background_tasks: Arc::new(Vec::new()),
         };
@@ -5319,7 +5555,7 @@ mod tests {
             ..Default::default()
         });
 
-        // Simulate hosted Node bootstrap -> control_plane_bootstrapped = true and refresh_topology_from_db becomes no-op.
+        // Simulate a pushed bootstrap -> control_plane_bootstrapped = true and refresh_topology_from_db becomes no-op.
         engine.bootstrap(BootstrapRequest {
             controller_epoch: CompactString::const_new("ep-node"),
             role: Role::Leader,
@@ -5799,6 +6035,23 @@ mod tests {
             CodexPerSlotRefresher::new(tmp_dir.clone(), Arc::new(EmptyFleet), None)
                 .with_token_url(format!("http://{addr}/oauth/token")),
         );
+
+        // A missing runtime snapshot must not turn a node's local exit into a direct POST.
+        write_codex_accounts(&tmp_dir, "vm-node", &initial).unwrap();
+        std::fs::write(
+            tmp_dir.join("vms/vm-node.json"),
+            serde_json::json!({
+                "id": "vm-node", "platform": "openai", "node_id": "offline",
+                "proxy": {"id": "px-local-offline"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(matches!(
+            refresher.refresh_per_slot("vm-node").await,
+            CodexAccessRefreshOutcome::Skipped { reason } if reason == "node_egress_unavailable"
+        ));
+        assert_eq!(oauth_hits.load(Ordering::SeqCst), 0);
 
         let (r1, r2, r3, r4) = tokio::join!(
             refresher.refresh_per_slot("vm-sf"),
@@ -6332,7 +6585,11 @@ mod tests {
             }
         }
 
-        async fn fetch_gemini(&self, timeout: Duration) -> GeminiHostListFetch {
+        async fn fetch_gemini(
+            &self,
+            timeout: Duration,
+            _body: &mut Vec<u8>,
+        ) -> GeminiHostListFetch {
             let (delay, out) = {
                 let mut st = self.state.lock();
                 st.gemini_fetch_count += 1;
@@ -6379,7 +6636,6 @@ mod tests {
         let ctrl = RustTopologyController::with_data_port(
             tmp.to_path_buf(),
             tmp.join("data"),
-            DataplanePlatforms::default(),
             Arc::clone(&engine),
             port,
             Some(Arc::new(ClusterDirectDialer::new())),
@@ -7321,6 +7577,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn proxy_readiness_follows_the_slot_across_pool_changes() {
+        let tmp = std::env::temp_dir().join(format!("topology-exit-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(tmp.join("vms")).unwrap();
+        std::fs::write(
+            tmp.join("vms/vm-test.json"),
+            serde_json::json!({
+                "id":"vm-test", "platform":"codex", "status":"running", "codex":{},
+                "proxy":{"id":"px-local", "host":"local", "scheme":"local"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let port = Arc::new(MockTopologyPort {
+            state: Mutex::new(MockTopologyState::healthy_with(vec![], vec![], None)),
+        });
+        let (ctrl, _) = make_test_controller(&tmp, Arc::clone(&port), 20);
+        let local = serde_json::json!({"id":"px-local", "enabled":1, "status":"ok"});
+        let mut ready = Vec::new();
+        for rows in [
+            vec![local.clone()],
+            vec![serde_json::json!({"id":"px-local", "enabled":0, "status":"dead"})],
+            vec![serde_json::json!({"id":"px-other", "enabled":1, "bound_vm_id":"vm-test"})],
+            vec![],
+            vec![local],
+        ] {
+            port.state.lock().proxies_res = Ok(rows);
+            assert!(ctrl.sync_topology("resync_wake").await);
+            let pushed = ctrl.inner.pushed.lock().by_key["codex_vm:vm-test"].clone();
+            let update: NodeTelemetryUpdate = serde_json::from_str(&pushed).unwrap();
+            ready.push(update.proxy_ready.unwrap());
+        }
+        std::fs::remove_dir_all(tmp).unwrap();
+        assert_eq!(ready, [true, false, false, false, true]);
+    }
+
+    #[tokio::test]
     async fn round15_daily_used_err_preserves_baseline_and_recovers() {
         let tmp = std::env::temp_dir().join(format!(
             "kin-topo-r15-daily-{}-{}",
@@ -7333,28 +7625,25 @@ mod tests {
             serde_json::to_vec(&serde_json::json!({
                 "id": "vm-daily",
                 "name": "vm-daily",
-                "platform": "claude",
+                "platform": "codex",
                 "status": "running",
                 "enabled": true,
                 "proxy_cli_enabled": true,
                 "proxy": { "id": "px-1", "url": "socks5://127.0.0.1:1080", "enabled": true },
-                "claude": { "account_uuid": "acct-daily-1" }
+                "codex": {}
             }))
             .unwrap(),
         )
         .unwrap();
 
         let mut initial_daily = HashMap::new();
-        initial_daily.insert("acct-daily-1".to_owned(), 2u32);
+        initial_daily.insert("codex_vm:vm-daily".to_owned(), 2u32);
         let mut st = MockTopologyState::healthy_with(Vec::new(), Vec::new(), None);
+        // Codex: Claude's daily count is owned by the Rust dataplane, so only the Codex
+        // telemetry carries the PG reading.
         st.routing_raw = serde_json::json!({
-            "quota": {
-                "daily_session_gate": {
-                    "enabled": true,
-                    "reset_timezone": "UTC",
-                    "tier_limits": { "default": 2, "pro": 2, "max_5x": 2, "max_20x": 2 }
-                }
-            }
+            "quota": { "daily_session_gate": { "enabled": true, "reset_timezone": "UTC" } },
+            "codex": { "quota": { "daily_session_limit": 2 } }
         });
         st.daily_used_res = Ok(initial_daily);
         let port = Arc::new(MockTopologyPort {
@@ -7366,7 +7655,7 @@ mod tests {
             eng.live_snapshot()
                 .nodes
                 .into_iter()
-                .find(|n| n.node_key.as_str() == "claude_vm:vm-daily")
+                .find(|n| n.node_key.as_str() == "codex_vm:vm-daily")
                 .map(|n| {
                     n.restrict_reasons
                         .contains(&scheduler_proto::RestrictReason::NewSessionsBlocked)
@@ -7408,7 +7697,7 @@ mod tests {
 
         // 3. Recovery with updated usage (`1 < limit 2`) clears dirty via config retry and applies cleanly.
         let mut recovered_daily = HashMap::new();
-        recovered_daily.insert("acct-daily-1".to_owned(), 1u32);
+        recovered_daily.insert("codex_vm:vm-daily".to_owned(), 1u32);
         port.state.lock().daily_used_res = Ok(recovered_daily);
         tokio::time::sleep(Duration::from_millis(30)).await;
         ctrl.tick().await;
@@ -7530,14 +7819,9 @@ mod tests {
 
     #[tokio::test]
     async fn real_pg18_topology_load_pg_all_12_queries_succeed_and_sync() {
-        let Some(base_url) = ["TEST_PG_URL", "VM2API_TEST_PG_URL"].iter().find_map(|k| {
-            std::env::var(k)
-                .ok()
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty())
-        }) else {
+        let Some(base_url) = gateway_store::test_pg_url() else {
             eprintln!(
-                "skipping real_pg18_topology_load_pg_all_12_queries_succeed_and_sync: TEST_PG_URL / VM2API_TEST_PG_URL unset"
+                "skipping real_pg18_topology_load_pg_all_12_queries_succeed_and_sync: VM2API_TEST_PG_URL unset"
             );
             return;
         };
@@ -7653,6 +7937,8 @@ mod tests {
 
                 INSERT INTO api_endpoints (id, name, base_url, created_at, updated_at)
                 VALUES ('ep-pg18-1', 'PG18 Endpoint', 'https://api.example.com', '2026-12-19T00:00:00Z', '2026-12-19T00:00:00Z');
+                INSERT INTO api_endpoints (id, name, base_url, max_concurrency, created_at, updated_at)
+                VALUES ('ep-pg18-cap', 'PG18 Capped', 'https://api.example.com', 7, '2026-12-19T00:00:00Z', '2026-12-19T00:00:00Z');
                 INSERT INTO api_endpoint_keys (id, endpoint_id, api_key, created_at)
                 VALUES ('epk-pg18-1', 'ep-pg18-1', 'sk-test-placeholder', '2026-12-19T00:00:00Z');
                 INSERT INTO api_endpoint_models (id, endpoint_id, sort, upstream_name, alias)
@@ -7713,9 +7999,9 @@ mod tests {
                     validated.account_snaps.len()
                 ));
             }
-            if validated.api_endpoints.len() != 1 {
+            if validated.api_endpoints.len() != 2 {
                 return Err(format!(
-                    "expected 1 api_endpoint, got {}",
+                    "expected 2 api_endpoints, got {}",
                     validated.api_endpoints.len()
                 ));
             }
@@ -7759,8 +8045,7 @@ mod tests {
             let ctrl = RustTopologyController::with_data_port(
                 tmp.clone(),
                 tmp.join("data"),
-                DataplanePlatforms::default(),
-                Arc::clone(&engine),
+                    Arc::clone(&engine),
                 port,
                 Some(Arc::new(ClusterDirectDialer::new())),
                 None,
@@ -7785,6 +8070,23 @@ mod tests {
                         .collect::<Vec<_>>()
                 ));
             }
+            // A channel's configured cap bounds both requests and sessions, and a saved change
+            // reaches the running engine on the resync that a save wakes.
+            let endpoint_caps = |id: &str| {
+                let snap = engine.config_snapshot();
+                snap.get_node(&format!("api_endpoint:{id}"))
+                    .map(|n| (n.capacity.max_concurrency, n.capacity.max_sessions))
+            };
+            let before = (endpoint_caps("ep-pg18-cap"), endpoint_caps("ep-pg18-1"));
+            if before != (Some((7, 7)), Some((20, 20))) {
+                return Err(format!("unexpected channel capacities: {before:?}"));
+            }
+            admin.get().await.map_err(|e| e.to_string())?
+                .batch_execute(&format!("UPDATE \"{schema}\".api_endpoints SET max_concurrency = 9 WHERE id = 'ep-pg18-cap'"))
+                .await.map_err(|e| e.to_string())?;
+            if !ctrl.sync_topology("resync_wake").await || endpoint_caps("ep-pg18-cap") != Some((9, 9)) {
+                return Err(format!("channel cap not applied live: {:?}", endpoint_caps("ep-pg18-cap")));
+            }
             // The VM page must publish a committed recovery before the next topology read.
             let store = vm2_store::Store::from_gateway(&gw);
             let record = vm2_store::repos::plugins::PluginSlotStateRecord {
@@ -7803,11 +8105,24 @@ mod tests {
             });
             crate::cp_wire::p6r::recover_degraded_slot(&store, &record.vm_id, &update)
                 .await.map_err(|e| e.to_string())?;
+            let recovered_row = store
+                .plugins()
+                .get_slot_state(vm2_monitors::openai_degraded::PLUGIN_ID, &record.vm_id)
+                .await
+                .map_err(|e| e.to_string())?;
             if published.get() != Some(&("codex_vm:vm-codex-pg18".into(), false))
                 || gw.scheduler_store.load_topology_openai_degraded_restricted().await
                     .map_err(|e| e.to_string())? != Some(HashSet::new())
+                || !recovered_row.as_ref().is_some_and(|r| {
+                    r.status == "normal"
+                        && !r.restricted
+                        && r.consecutive_degraded == 0
+                        && r.detection_source.as_deref() == Some("manual_recover")
+                })
             {
-                return Err("VM cooldown clear must commit and push recovery immediately".into());
+                return Err(format!(
+                    "VM cooldown clear must commit normal state and push recovery immediately: {recovered_row:?}"
+                ));
             }
 
             // A pre-045 database cannot authorize recovery of previously restricted slots.

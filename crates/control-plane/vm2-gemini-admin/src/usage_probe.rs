@@ -44,7 +44,7 @@ impl ProbePolicy {
         let pool = &normalized["pool"];
         let n = |k: &str, d: i64| pool.get(k).and_then(Value::as_f64).map_or(d, |x| x as i64);
         Self {
-            interval_secs: n("usage_probe_interval_secs", 0),
+            interval_secs: n("usage_probe_interval_secs", 60),
             concurrency: n("usage_probe_concurrency", 2).max(1) as usize,
             timeout_ms: n("usage_probe_timeout_ms", 20_000),
             account_ids: pool
@@ -366,17 +366,6 @@ impl UsageProbeMonitor {
             .iter()
             .find(|(k, _)| k == id)
             .map(|(_, f)| f.clone())
-    }
-
-    /// `runSingleProbe(env, { manual, reason, timeoutMs })`.
-    pub fn run_single(
-        self: &Arc<Self>,
-        env: Value,
-        manual: bool,
-        reason: &str,
-        timeout_ms: Option<i64>,
-    ) -> SharedOutcome {
-        self.start_probe(env, manual, reason, timeout_ms, true)
     }
 
     fn start_probe(

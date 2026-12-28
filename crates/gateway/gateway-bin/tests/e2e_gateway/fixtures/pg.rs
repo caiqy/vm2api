@@ -13,14 +13,7 @@ pub(crate) const SCHEDULER_HEALTH_SCHEMA: &str = concat!(
     include_str!("../../../../../../migrations/055_codex_drain_order.sql"),
 );
 
-fn test_pg_url() -> Option<String> {
-    ["TEST_PG_URL", "VM2API_TEST_PG_URL"].iter().find_map(|k| {
-        std::env::var(k)
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-    })
-}
+use gateway_store::test_pg_url;
 
 pub(crate) struct TestPg {
     base_url: String,
@@ -404,6 +397,17 @@ pub(crate) async fn seed_e2e_pg(pool: &PgPool, raw_api_key: &str, upstream_base_
                 alias_key TEXT PRIMARY KEY,
                 device_key TEXT NOT NULL REFERENCES refusal_device_blocks(device_id) ON DELETE CASCADE
             );
+            CREATE TABLE IF NOT EXISTS policy_device_cooldowns (
+                device_id TEXT PRIMARY KEY,
+                first_seen_at TEXT NOT NULL,
+                last_seen_at TEXT NOT NULL,
+                cooldown_expires_at TEXT NOT NULL,
+                hit_count BIGINT NOT NULL DEFAULT 0,
+                strike_count BIGINT NOT NULL DEFAULT 0,
+                distinct_fingerprints TEXT NOT NULL DEFAULT '[]',
+                last_category TEXT,
+                last_reason TEXT
+            );
             CREATE TABLE IF NOT EXISTS refusal_session_blocks (
                 session_id TEXT PRIMARY KEY,
                 first_seen_at TEXT NOT NULL,
@@ -438,6 +442,18 @@ pub(crate) async fn seed_e2e_pg(pool: &PgPool, raw_api_key: &str, upstream_base_
         ))
         .await
         .expect("seed execution board epochs");
+    client
+        .batch_execute(include_str!(
+            "../../../../../../migrations/066_api_endpoint_max_concurrency.sql"
+        ))
+        .await
+        .expect("seed api endpoint max concurrency");
+    client
+        .batch_execute(include_str!(
+            "../../../../../../migrations/067_request_commit_order.sql"
+        ))
+        .await
+        .expect("seed request commit order");
     client
         .execute(
             "INSERT INTO api_keys (id, name, key, key_hash, status, max_concurrency, group_id) VALUES ($1, 'e2e', $2, $3, 'active', 4, 1)",

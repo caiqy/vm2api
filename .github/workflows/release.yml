@@ -47,7 +47,7 @@ jobs:
       - name: stage pinned payload
         run: |
           npm ci --omit=dev --ignore-scripts --no-audit --no-fund
-          # Every amd64 asset, Go helpers included, is the pinned production build.
+          # Every amd64 asset is the pinned production build.
           node scripts/fetch-payload.mjs --crag-arch amd64
           node scripts/fetch-payload.mjs --crag-arch amd64 --stage dist
       - uses: actions/upload-artifact@v7
@@ -100,6 +100,8 @@ jobs:
           platforms: linux/amd64
           provenance: false
           push: true
+          build-args: |
+            OFFICIAL_RELEASE=${{ github.ref_type == 'tag' && format('{0}@{1}', github.repository, github.ref_name) || '' }}
           tags: ${{ steps.meta.outputs.image }}
           cache-from: type=gha,scope=vm2api
           cache-to: type=gha,scope=vm2api,mode=max,ignore-error=true

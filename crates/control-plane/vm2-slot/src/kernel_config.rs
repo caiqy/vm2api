@@ -68,9 +68,10 @@ use crate::kind::{
     is_custom_os_slot, runtime_kind, slot_claude_dir, slot_home,
 };
 use crate::machine_profile::{
-    build_telemetry_identity_from_profile, to_public_slot_machine_profile,
+    build_telemetry_identity_from_profile, coerce_legacy_profile_to_linux,
+    to_public_slot_machine_profile,
 };
-use crate::machine_spec::normalize_computer_os;
+use crate::machine_spec::coerce_legacy_computer_os;
 use crate::naming::worker_run_dir;
 use crate::owner::FileOwner;
 use crate::runfiles::{
@@ -215,6 +216,20 @@ pub fn max_request_bytes(routing: Option<&JsValue>) -> f64 {
         return DEFAULT_MAX_REQUEST_BYTES;
     }
     128f64.min(8f64.max(js_round(mib))) * 1024.0 * 1024.0
+}
+
+/// `inboundBodyLimit(routing, KIN_MAX_BODY)`: caps `failover.max_request_mib` by `KIN_MAX_BODY`
+/// (defaulting to 128 MiB when unset/invalid), matching `gateway-bin`.
+pub fn max_request_bytes_with_env(routing: Option<&JsValue>, env: &SlotEnv) -> f64 {
+    const DEFAULT_CEILING: f64 = 128.0 * 1024.0 * 1024.0;
+    let ceiling = env
+        .get("KIN_MAX_BODY")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(DEFAULT_CEILING);
+    ceiling.min(max_request_bytes(routing))
 }
 
 /// `normalizeSessionIdleTtlSeconds(value)` (fallback 600).
@@ -566,6 +581,15 @@ fn caps_of<'a>(
 /// (native CC follows its natural cadence without an artificial 600s batching override).
 pub const CAP_CRAG_NATIVE_TUI_TELEMETRY_V1: &str = "crag_native_tui_telemetry_v1";
 
+/// Capability advertised by CRAG kernels running zero-PTY single-process in-memory SHM telemetry
+/// (native CC follows its natural cadence without an artificial 600s batching override).
+pub const CAP_CRAG_SHM_INMEM_TELEMETRY_V1: &str = "crag_shm_inmem_telemetry_v1";
+
+fn caps_support_native_telemetry(caps: Option<&JsValue>) -> bool {
+    caps_include(caps, CAP_CRAG_NATIVE_TUI_TELEMETRY_V1)
+        || caps_include(caps, CAP_CRAG_SHM_INMEM_TELEMETRY_V1)
+}
+
 /// `supportsModeBAdaptiveBuildersKernel({ manifest, capabilities })`.
 pub fn supports_mode_b_adaptive_builders_kernel(
     manifest: Option<&JsObject>,
@@ -577,16 +601,14 @@ pub fn supports_mode_b_adaptive_builders_kernel(
     )
 }
 
-/// True when the target CRAG kernel advertises companion PTY native TUI telemetry
-/// (`crag_native_tui_telemetry_v1`) so `kernel.json` omits the artificial 600s batching override.
+/// True when the target CRAG kernel advertises native CC telemetry
+/// (`crag_native_tui_telemetry_v1` or `crag_shm_inmem_telemetry_v1`) so `kernel.json` omits the
+/// artificial 600s batching override.
 pub fn supports_crag_native_tui_telemetry_kernel(
     manifest: Option<&JsObject>,
     capabilities: Option<&JsValue>,
 ) -> bool {
-    caps_include(
-        caps_of(manifest, capabilities),
-        CAP_CRAG_NATIVE_TUI_TELEMETRY_V1,
-    )
+    caps_support_native_telemetry(caps_of(manifest, capabilities))
 }
 
 fn non_empty_caps_array(v: Option<&JsValue>) -> Option<&JsValue> {
@@ -596,7 +618,8 @@ fn non_empty_caps_array(v: Option<&JsValue>) -> Option<&JsValue> {
     }
 }
 
-/// Resolves whether a CRAG kernel supports `crag_native_tui_telemetry_v1` with manifest precedence:
+/// Resolves whether a CRAG kernel supports native telemetry (`crag_native_tui_telemetry_v1` or
+/// `crag_shm_inmem_telemetry_v1`) with manifest precedence:
 /// - Explicit non-empty `caps_arg` or an installed `manifest.capabilities` array is authoritative
 ///   and MUST NOT be overridden by stale persisted capabilities on `target`.
 /// - Only when neither is present does lookup fall back across `target` (`capabilities`,
@@ -608,10 +631,10 @@ pub fn resolve_crag_native_tui_telemetry_capability(
     target: &JsValue,
 ) -> bool {
     if let Some(explicit) = non_empty_caps_array(caps_arg) {
-        return caps_include(Some(explicit), CAP_CRAG_NATIVE_TUI_TELEMETRY_V1);
+        return caps_support_native_telemetry(Some(explicit));
     }
     if let Some(manifest_caps @ JsValue::Array(_)) = manifest.and_then(|m| m.get("capabilities")) {
-        return caps_include(Some(manifest_caps), CAP_CRAG_NATIVE_TUI_TELEMETRY_V1);
+        return caps_support_native_telemetry(Some(manifest_caps));
     }
     let fallback = [
         target.get("capabilities"),
@@ -622,7 +645,7 @@ pub fn resolve_crag_native_tui_telemetry_capability(
     ]
     .into_iter()
     .find_map(non_empty_caps_array);
-    caps_include(fallback, CAP_CRAG_NATIVE_TUI_TELEMETRY_V1)
+    caps_support_native_telemetry(fallback)
 }
 
 fn parse_semver_tuple(raw: &str) -> Option<(f64, f64, f64)> {
@@ -1154,9 +1177,22 @@ pub struct KernelPlan {
     /// for this target record.
     pub private_dirs: bool,
     pub accept_native_setup: Option<JsValue>,
-    /// A baked KVM node slot with no profile its kernel reads keeps the guest's own
-    /// identity: boot never turns its telemetry on, and neither may a live apply.
-    pub keeps_guest_identity: bool,
+    /// Whether telemetry would report the guest's own identity, and from which kernel.
+    pub guest_identity: GuestIdentity,
+}
+
+/// A baked KVM node slot with no machine profile its kernel reads reports its guest's own
+/// identity. Kernels before 6.0.17 report a built-in Ubuntu identity instead, so a live apply
+/// may only turn such a slot on once its running kernel is known to be current.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GuestIdentity {
+    /// Every other slot: no extra condition.
+    #[default]
+    NotUsed,
+    /// 9p guest: the current kernel is pushed to the node before any `kernel.json`.
+    PushedKernel,
+    /// custom-erofs guest: boots the node's shared-store kernel, which nothing here updates.
+    SharedStoreKernel,
 }
 
 fn obj_or_empty(v: &JsValue) -> JsObject {
@@ -1228,8 +1264,15 @@ pub fn plan_kernel_config(
         headless_bridge: false,
         shm_profile: shm,
     };
+    let vm_id_fallback = target
+        .get("id")
+        .and_then(JsValue::as_str)
+        .unwrap_or("legacy-slot");
     let active_mp = (!ctx.host.native && !codex)
-        .then(|| plain_object(target.get("machine_profile")).cloned())
+        .then(|| {
+            plain_object(target.get("machine_profile"))
+                .map(|mp| coerce_legacy_profile_to_linux(mp, vm_id_fallback))
+        })
         .flatten();
     let caps_arg: Option<JsValue> = first_truthy([
         opts.capabilities.as_ref(),
@@ -1240,7 +1283,7 @@ pub fn plan_kernel_config(
     // (`slot_machine_profile_v1`), even before `host_ready` reports its capabilities.
     let chose_computer_os = ["target_computer_os", "computer_os"]
         .iter()
-        .any(|k| normalize_computer_os(target.get(k).and_then(JsValue::as_str)).is_some());
+        .any(|k| coerce_legacy_computer_os(target.get(k).and_then(JsValue::as_str)).is_some());
     let supports_mp = chose_computer_os
         || supports_slot_machine_profile_kernel(
             manifest.as_ref(),
@@ -1250,8 +1293,14 @@ pub fn plan_kernel_config(
     let emit_mp = active_mp.is_some() && supports_mp;
     // A baked KVM node keeps the guest's own identity, except for a slot whose profile
     // the kernel reads (the computer system it was created as must reach telemetry).
-    let keeps_guest_identity =
-        ctx.host.baked_kernel && runtime_kind(record) == RuntimeKind::Kvm && !emit_mp;
+    let guest_identity =
+        if !ctx.host.baked_kernel || runtime_kind(record) != RuntimeKind::Kvm || emit_mp {
+            GuestIdentity::NotUsed
+        } else if is_custom_kvm_mode(record, &ModeOpts::default(), env) {
+            GuestIdentity::SharedStoreKernel
+        } else {
+            GuestIdentity::PushedKernel
+        };
     let pick = |explicit: &Option<String>, key: &str| -> String {
         let explicit = explicit
             .as_ref()
@@ -1292,7 +1341,7 @@ pub fn plan_kernel_config(
     let request_bytes = if routing.is_none() && prev_max > 0.0 {
         prev_max
     } else {
-        max_request_bytes(routing)
+        max_request_bytes_with_env(routing, env)
     };
     let cch = match routing {
         None => !is_false(previous.get("cch_enabled")),
@@ -1446,17 +1495,21 @@ pub fn plan_kernel_config(
                 accept_native_setup = Some(JsValue::Object(t));
             }
         }
-        let telemetry_identity =
-            if telemetry.is_some() && slot_telemetry_enabled(&target) && !keeps_guest_identity {
-                match (&active_mp, emit_mp) {
-                    (Some(mp), true) => {
-                        TelemetryIdentity::FromProfile(build_telemetry_identity_from_profile(mp))
-                    }
-                    _ => TelemetryIdentity::Workstation(workstation_identity(&target)),
+        let telemetry_identity = if telemetry.is_some() && slot_telemetry_enabled(&target) {
+            match (guest_identity, &active_mp, emit_mp) {
+                (GuestIdentity::NotUsed, Some(mp), true) => {
+                    TelemetryIdentity::FromProfile(build_telemetry_identity_from_profile(mp))
                 }
-            } else {
-                TelemetryIdentity::Untouched
-            };
+                (GuestIdentity::NotUsed, ..) => {
+                    TelemetryIdentity::Workstation(workstation_identity(&target))
+                }
+                (GuestIdentity::PushedKernel, ..) => TelemetryIdentity::GuestOwn,
+                // Its shared-store kernel may be too old: only a live apply turns it on.
+                (GuestIdentity::SharedStoreKernel, ..) => TelemetryIdentity::Untouched,
+            }
+        } else {
+            TelemetryIdentity::Untouched
+        };
         CragV2Block {
             audit_retention_days: JsValue::from(telemetry_audit_retention_days(audit_routing)),
             requested_session_slots: requested_crag_session_slots(
@@ -1534,7 +1587,7 @@ pub fn plan_kernel_config(
         claude,
         private_dirs,
         accept_native_setup,
-        keeps_guest_identity,
+        guest_identity,
     }
 }
 
@@ -2048,19 +2101,6 @@ pub fn write_worker_files(
     })
 }
 
-/// The kernel.json `vm2d` would write for this slot, without touching disk
-/// (V3 dry-run: compare with the live file byte for byte).
-pub fn kernel_json_text(
-    ctx: &KernelCtx<'_>,
-    record: &JsValue,
-    vm: &JsValue,
-    previous: &JsObject,
-    secret: &str,
-    opts: &KernelOpts,
-) -> String {
-    config_text(&plan_kernel_config(ctx, record, vm, previous, secret, opts).config)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2195,19 +2235,19 @@ mod tests {
         JsValue::Object(o)
     }
 
-    /// A cli-node slot created as a macOS computer gets its profile in the first
-    /// kernel.json, before `host_ready` reports `slot_machine_profile_v1`.
+    /// 3-OS retirement: a cli-node slot with a legacy macOS record transparently coerces its
+    /// profile and telemetry identity to Linux in kernel.json.
     #[test]
     fn wrap_slot_with_a_computer_system_emits_profile_before_capabilities() {
         let c = plan_for(&slot(&[("target_computer_os", "macos".into())]), false);
         let mp = c.get("machine_profile").expect("machine_profile");
-        assert_eq!(mp.get("os_family"), Some(&JsValue::from("darwin")));
+        assert_eq!(mp.get("os_family"), Some(&JsValue::from("linux")));
         let id = c
             .get("telemetry")
             .and_then(|t| t.get("identity"))
             .expect("telemetry.identity");
-        assert_eq!(id.get("platform"), Some(&JsValue::from("macos")));
-        assert_eq!(id.get("platform_raw"), Some(&JsValue::from("darwin")));
+        assert_eq!(id.get("platform"), Some(&JsValue::from("linux")));
+        assert_eq!(id.get("platform_raw"), Some(&JsValue::from("linux")));
 
         // Legacy slot (no computer system, no capability): unchanged, no profile.
         let legacy = plan_for(&slot(&[]), false);
@@ -2221,7 +2261,8 @@ mod tests {
     }
 
     /// A baked-kernel KVM CRAG slot with a profile its kernel reads still passes the
-    /// profile identity to telemetry; without one the guest's identity is untouched.
+    /// profile identity to telemetry; without one the guest keeps its own identity, and only
+    /// a 9p guest boots with telemetry on.
     #[test]
     fn baked_kvm_crag_slot_keeps_the_profile_identity() {
         let crag = |extra: &[(&str, JsValue)]| {
@@ -2238,21 +2279,46 @@ mod tests {
             .get("telemetry")
             .and_then(|t| t.get("identity"))
             .expect("telemetry.identity");
-        assert_eq!(id.get("platform_raw"), Some(&JsValue::from("darwin")));
+        assert_eq!(id.get("platform_raw"), Some(&JsValue::from("linux")));
         assert!(c.get("machine_profile").is_some());
 
-        let legacy = plan_for(&crag(&[]), true);
-        assert!(
-            legacy
-                .get("telemetry")
-                .and_then(|t| t.get("identity"))
-                .is_none()
-        );
+        let switch = |on: bool| {
+            let policy = JsObject::new().with("telemetry_disabled", !on);
+            ("seed_policy", JsValue::from(policy))
+        };
+        let bare = |extra: &[(&str, JsValue)]| {
+            let mut all = vec![("machine_profile", JsValue::Null)];
+            all.extend(extra.iter().cloned());
+            crag(&all)
+        };
+        let telemetry = |vm: &JsValue, baked: bool| {
+            let c = plan_for(vm, baked);
+            c.get("telemetry").cloned().expect("telemetry")
+        };
 
-        assert!(kernel_plan_for(&crag(&[]), true).keeps_guest_identity);
-        assert!(
-            !kernel_plan_for(&crag(&[("computer_os", "macos".into())]), true).keeps_guest_identity
+        // 9p guest: enabled and nothing of ours; the kernel reads the guest's identity.
+        let on = telemetry(&bare(&[switch(true)]), true);
+        assert_eq!(on.get("enabled"), Some(&JsValue::Bool(true)));
+        assert!(on.get("identity").is_none());
+        assert!(on.get("dmi_dir").is_none());
+        let off = telemetry(&bare(&[switch(false)]), true);
+        assert!(off.get("enabled").is_none());
+
+        // custom-erofs guest: its kernel may be too old, so boot stays off.
+        let erofs = bare(&[switch(true), ("kernel", "crag-debian13".into())]);
+        assert!(telemetry(&erofs, true).get("enabled").is_none());
+
+        // Not a baked node host: the workstation identity as before.
+        let local = telemetry(&bare(&[switch(true)]), false);
+        assert!(local.get("identity").is_some());
+
+        let kind = |vm: &JsValue, baked: bool| kernel_plan_for(vm, baked).guest_identity;
+        assert_eq!(kind(&bare(&[]), true), GuestIdentity::PushedKernel);
+        assert_eq!(kind(&erofs, true), GuestIdentity::SharedStoreKernel);
+        assert_eq!(
+            kind(&crag(&[("computer_os", "macos".into())]), true),
+            GuestIdentity::NotUsed
         );
-        assert!(!kernel_plan_for(&crag(&[]), false).keeps_guest_identity);
+        assert_eq!(kind(&bare(&[]), false), GuestIdentity::NotUsed);
     }
 }

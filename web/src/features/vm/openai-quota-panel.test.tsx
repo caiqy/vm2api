@@ -295,7 +295,7 @@ describe('Codex weekly quota projections', () => {
   it('uses the priced part of the same sample and discloses the gap', () => {
     const html = renderWeek()
     expect(html).toContain(
-      '已计价 $406.66 · 预计周总额 $1848.45 · 预计剩余 $1441.79'
+      '已计价 $406.66 · 预计周总额 $1,848.45 · 预计剩余 $1,441.79'
     )
     expect(html).toContain('部分请求未定价')
     expect(html).toContain('可能偏低')
@@ -310,7 +310,7 @@ describe('Codex weekly quota projections', () => {
       total_usd: 1848.47,
       remaining_usd: 1441.81,
     })
-    expect(html).toContain('预计周总额 $1848.47 · 预计剩余 $1441.81')
+    expect(html).toContain('预计周总额 $1,848.47 · 预计剩余 $1,441.81')
     expect(html).not.toContain('未定价')
     expect(renderWeek({ used_ratio: 1 }, { utilization_7d: 1 })).toContain(
       '预计剩余 $0'

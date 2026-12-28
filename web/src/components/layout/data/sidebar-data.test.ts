@@ -1,7 +1,17 @@
+import { VIEW_TITLES, type ViewId } from '@/config/nav'
 import { describe, expect, it } from 'vitest'
 import { homePathFor, navGroupsFor, visibleNavGroups } from './sidebar-data'
 
 describe('sidebar permissions', () => {
+  it('uses the page titles for built-in navigation and search', () => {
+    for (const group of navGroupsFor(null, [])) {
+      for (const item of group.items) {
+        const view = String(item.url).slice(1) as ViewId
+        expect(item.title).toBe(VIEW_TITLES[view])
+      }
+    }
+  })
+
   it('does not treat an explicit empty view list as unrestricted', () => {
     expect(navGroupsFor([])).toEqual([])
   })
@@ -43,6 +53,14 @@ describe('sidebar permissions', () => {
     expect(homePathFor(['keys', 'logs'])).toBe('/logs')
     expect(homePathFor(['billing'])).toBe('/welcome')
     expect(homePathFor([])).toBe('/welcome')
+  })
+
+  it('lands a phone on 待办 when the account can see it', () => {
+    expect(homePathFor(['overview', 'vm'], true)).toBe('/todo')
+    expect(homePathFor(['vm', 'keys'], true)).toBe('/todo')
+    expect(homePathFor(['overview', 'logs'], true)).toBe('/overview')
+    expect(homePathFor(['keys', 'logs'], true)).toBe('/logs')
+    expect(homePathFor([], true)).toBe('/welcome')
   })
 
   it('shows nothing until /me arrives and nothing for an unknown role', () => {

@@ -55,7 +55,7 @@ export function ChipGroup<T extends string | number>({
             }
             className={cn(
               COARSE_HIT_CLASS,
-              'h-7 min-w-9 cursor-pointer rounded-md border px-2 text-xs tabular-nums transition-colors duration-150 outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50',
+              'h-7 min-w-9 cursor-pointer rounded-md border px-2 text-xs tabular-nums transition-colors duration-150 outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50 max-md:min-w-11',
               on
                 ? 'border-primary bg-primary text-primary-foreground'
                 : 'border-border bg-background text-muted-foreground hover:border-primary/50 hover:text-foreground'
@@ -75,6 +75,7 @@ export function FamilyLimitSelect({
   label,
   value,
   min,
+  max = 20,
   emptyText,
   onChange,
   disabled,
@@ -83,10 +84,28 @@ export function FamilyLimitSelect({
   label: string
   value: number | null
   min: 0 | 1
+  max?: number
   emptyText?: string
   onChange: (value: number | null) => void
   disabled?: boolean
 }) {
+  // 范围大时下拉太长，改成直接填数字。
+  if (max > 20) {
+    return (
+      <DraftIntInput
+        id={id}
+        className='w-28'
+        aria-label={label}
+        value={value ?? min}
+        min={min}
+        max={max}
+        fallback={value ?? min}
+        commitOnType
+        disabled={disabled}
+        onCommit={onChange}
+      />
+    )
+  }
   return (
     <select
       id={id}
@@ -99,7 +118,7 @@ export function FamilyLimitSelect({
       }
     >
       {emptyText && <option value=''>{emptyText}</option>}
-      {Array.from({ length: 21 - min }, (_, i) => i + min).map((n) => (
+      {Array.from({ length: max + 1 - min }, (_, i) => i + min).map((n) => (
         <option key={n} value={n}>
           {n}
         </option>

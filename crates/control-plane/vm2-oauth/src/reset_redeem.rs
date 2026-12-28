@@ -177,10 +177,7 @@ fn load_account(host: &dyn ResetHost, vm_id: &str) -> Result<(Value, String), Va
             400,
         ));
     }
-    let account = js::get(vm.get("claude"), "account_uuid")
-        .filter(|v| truthy(Some(v)))
-        .map(|v| js::to_string(Some(v)))
-        .unwrap_or_else(|| js::str_or_empty(vm.get("id")));
+    let account = vm2_sched_helpers::claude::account_session_key_for_vm(&vm);
     Ok((vm, account))
 }
 
@@ -420,7 +417,6 @@ fn read_state(file: &Path) -> Option<Value> {
 fn write_state(file: &Path, state: &Value) -> std::io::Result<()> {
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir)?;
-        let _ = std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700));
     }
     let text = js::stringify_pretty(state);
     crate::credfile::atomic_write(file, format!("{text}\n").as_bytes(), 0o600)
@@ -839,4 +835,26 @@ async fn redeem_org_leased(
         }
     }
     with_ok(public_outcome(&claimed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    /// `data/` is shared: the Gemini host's unprivileged sandbox must be able to pass through it.
+    #[test]
+    fn write_state_keeps_the_shared_data_dir_mode() {
+        let dir = std::env::temp_dir().join(format!("vm2-reset-state-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let file = dir.join("claude-reset-state.json");
+
+        write_state(&file, &json!({ "operations": {}, "fences": {} })).unwrap();
+
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let got = (mode(&dir), mode(&file));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(got, (0o755, 0o600));
+    }
 }
